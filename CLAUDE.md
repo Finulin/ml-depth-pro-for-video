@@ -2,81 +2,121 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+This is a fork of Apple's Depth Pro that adds a full **video → depth → stereo/3D** pipeline on top of the original monocular depth model. Most active development is in the shell orchestrators, the `src/depth_pro/cli/` tools, and their tkinter GUIs — the `network/` model code is largely upstream. Note: CLI help text, comments, and GUI labels are written in **German**; match that when editing them.
+
 ## Setup
 
 ```bash
-# Create environment and install
-conda create -n depth-pro python=3.9
-conda activate depth-pro
+# The conda env used by all shell scripts is named "depth-pro-for-video"
+conda create -n depth-pro-for-video python=3.12
+conda activate depth-pro-for-video
 pip install -e .
 
-# Download pre-trained model weights (~1.9 GB)
+# Download pre-trained model weights (~1.9 GB) into checkpoints/
 source get_pretrained_models.sh
 ```
+
+The shell scripts (`video2depth.sh`, `depth2stereo.sh`, `floating_window.sh`) run `conda activate depth-pro-for-video` themselves, so the env name matters. ML stereo methods additionally clone [nunif](https://github.com/nagadomi/nunif) into `~/.cache/nunif_repo` on first use (~400 MB, automatic).
 
 ## Common Commands
 
 ```bash
-# Run depth estimation on images
+# 1. Depth estimation on an image / directory of frames
 depth-pro-run -i <image_or_dir> -o <output_dir>
 
-# Run with temporal filter on video frames
-depth-pro-run -i <frames_dir> -o <output_dir> --filter ema --alpha 0.3
+# Temporal filtering on video frames (note flags: --filter-mode / --smooth / --window-size)
+depth-pro-run -i <frames_dir> -o <output_dir> --filter-mode ema --smooth 0.6
+depth-pro-run -i <frames_dir> -o <output_dir> --save-npz   # also emit raw float32 metric depth
 
-# Process a full video (extract → infer → encode)
+# 2. Process a whole video end-to-end (extract → infer → encode depth video)
 ./video2depth.sh <video.mp4> [filter_mode] [param1] [param2]
 
-# Run tests
-pytest
+# 3. Build a stereo/3D video from an RGB video + its depth (.npz or depth video)
+./depth2stereo.sh --format half-sbs --inpainting geometric <video.mp4> [out_prefix]
+depth2stereo -i <video.mp4> -d <depth.npz> -o <out_prefix> --format anaglyph
+
+# 4. Apply a floating-window (black side bars) to an L/R or anaglyph stereo video
+./floating_window.sh ...     # or:  floating-window -i <video> ...
+
+# Lint (ruff config in pyproject.toml: line-length 100, rules E/F/D/I)
+ruff check src
+# pytest is configured (testpaths=["tests"]) but no tests/ dir exists yet —
+# `pytest` currently collects nothing.
 ```
 
-## Architecture
+`add_depth_suffix.sh <dir>` batch-renames videos to `<name>_depth.<ext>` so `depth2stereo.sh`'s auto-discovery can find them.
 
-The project wraps Apple's Depth Pro model with a video-processing pipeline.
+## Pipeline Architecture
 
-### Inference Pipeline
+The repo is three stages, chained by file naming conventions in a shared directory:
+
+```
+video.mp4 ──video2depth.sh──▶ video_depth.mp4 (+ video_depth.npz)
+                                      │
+RGB + depth ──depth2stereo.sh──▶ video_stereo.mp4 (SBS / anaglyph / L+R)
+                                      │
+        L/R stereo ──floating_window.sh──▶ framed stereo video
+```
+
+`depth2stereo.sh` auto-discovers depth next to the video, preferring `<name>_depth.npz` (raw metric float32 from `--save-npz`), then `<name>_depthmap.mp4`, then `<name>_depth.mp4`.
+
+### Stage 1 — Monocular depth inference
 
 ```
 Input Image → Transform → DepthProEncoder → MultiresConvDecoder → Head → depth (meters)
                                                                  → FOVNetwork → focallength_px
 ```
 
-**Key files:**
 - `src/depth_pro/__init__.py` — Public API: `create_model_and_transforms()`, `load_rgb()`
-- `src/depth_pro/depth_pro.py` — `DepthPro` nn.Module + `DepthProConfig` dataclass; `model.infer(image, f_px)` returns `{depth, focallength_px}`
+- `src/depth_pro/depth_pro.py` — `DepthPro` nn.Module + `DepthProConfig`; `model.infer(image, f_px)` → `{depth, focallength_px}`
 - `src/depth_pro/utils.py` — `load_rgb()` (EXIF rotation, HEIC support), `fpx_from_f35()`
+- `src/depth_pro/network/encoder.py` — `DepthProEncoder`: image-pyramid + overlapping-patch ViT + full-image ViT → multi-resolution features
+- `src/depth_pro/network/decoder.py` — `MultiresConvDecoder`: fuses features bottom-up via `FeatureFusionBlock2d`
+- `src/depth_pro/network/fov.py` — `FOVNetwork`: estimates camera FOV for metric conversion
+- `src/depth_pro/network/vit_factory.py` — `create_vit()`; only preset in use is `"dinov2l16_384"`
+- `src/depth_pro/cli/run.py` — `depth-pro-run` entry point; processes image dirs, applies temporal filters, writes 16-bit PNG; `--save-npz` also writes raw metric `.npz`. Optional `--tiling` splits large frames into 1536×1536 tiles.
+- `video2depth.sh` — validates disk space → ffmpeg frame extract → `depth-pro-run` → H.264 encode (CRF 18) → cleanup.
 
-### Network Components
+### Stage 2 — Depth → stereo (`src/depth_pro/cli/depth2stereo.py`, ~34 KB, the core of this fork)
 
-- `src/depth_pro/network/encoder.py` — `DepthProEncoder`: builds an image pyramid, encodes overlapping patches via patch ViT + full image via image ViT, returns multi-resolution feature maps
-- `src/depth_pro/network/decoder.py` — `MultiresConvDecoder`: progressively fuses multi-resolution features bottom-up via `FeatureFusionBlock2d`
-- `src/depth_pro/network/fov.py` — `FOVNetwork`: estimates camera FOV from decoder features for metric depth conversion
-- `src/depth_pro/network/vit_factory.py` — `create_vit()` factory; only preset currently in use is `"dinov2l16_384"` (DINOv2 Large, 384×384)
+Warps the RGB frame by per-pixel disparity derived from depth to synthesize a second eye, then fills disocclusion holes. Two families of hole-fillers selected by `--inpainting`:
 
-### CLI & Video Processing
+- **Classic** (`none`, `geometric`, `lama`): forward-warp then directional/morphological fill or LaMa.
+- **nunif/iw3 ML** (`row_flow`, `mlbw_l4`, `forward_inpaint`, `mlbw_inpaint`): backward-warp / ML inpaint models loaded from the cloned nunif repo via `_ensure_nunif()` (clones to `~/.cache/nunif_repo`, adds it to `sys.path`, imports `nunif` + `iw3`). Models are cached in `_nunif_model_cache`. `--max-width` downscales for ML inference to save memory.
 
-- `src/depth_pro/cli/run.py` — `depth-pro-run` entry point; processes image directories; implements 8 temporal filtering modes; writes 16-bit normalized PNG depth maps
-- `video2depth.sh` — Shell orchestrator: validates disk space → extracts frames via ffmpeg → calls `depth-pro-run` → encodes output video (H.264, CRF 18) → cleans up frames
+Key controls: `--format` (half-sbs/full-sbs/top-bottom/anaglyph/lr), `--divergence` (parallax %), `--convergence` (zero-parallax plane), `--synthetic-view` (both/left/right), `--norm-mode` (`global` percentile-clipped scale over the whole clip vs `none`), `--depth-near` (which tone = near; `white` matches video2depth output), edge/inner/outer `--*-dilation`, `--reflect-pad`.
 
-### Temporal Filter Modes
+**Depth convention**: depth videos are stored inverted as `(1 - depth_norm) * 65535` (white = near); `load_depth_source()` inverts this back. `.npz` holds raw meters.
+
+### Stage 3 — Floating window (`src/depth_pro/cli/floating_window.py`)
+
+Adds black side bars to L/R or anaglyph stereo to fix window-violation discomfort; `--smoothing` controls bar-width temporal smoothing.
+
+### GUIs
+
+`depth2stereo_gui.py` and `floating_window_gui.py` (repo root) are tkinter front-ends that build a command line and run the corresponding `.sh` script via `subprocess`, streaming output. `floating_window.py` also has its own GUI module at `src/depth_pro/cli/floating_window.py`. Console entry points (`pyproject.toml`): `depth-pro-run`, `depth2stereo`, `floating-window`.
+
+## Temporal Filter Modes (`depth-pro-run --filter-mode`)
 
 | Mode | Parameters | Description |
 |------|-----------|-------------|
 | `none` | — | Raw per-frame output |
-| `ema` | `--alpha` (0.0–1.0) | Exponential moving average |
-| `median` | `--window_size` (3–15) | Sliding window median |
+| `ema` | `--smooth` (0.1–1.0) | Exponential moving average (default) |
+| `ema_norm` | `--smooth`, `--norm-decay`, `--norm-buffer-size` | EMA with temporally-stabilized normalization |
+| `median` | `--window-size` (3–15) | Sliding window median |
 | `combined` | both above | Median + EMA |
-| `bilateral` | — | Edge-preserving bilateral filter |
-| `optical_flow` | — | Motion-aware depth warping |
-| `gmm` | `--components` (2–5) | Gaussian Mixture Model |
-| `savgol` | — | Savitzky-Golay polynomial |
+| `bilateral` | `--bilateral-spatial`, `--bilateral-range` | Edge-preserving bilateral filter |
+| `optical_flow` | `--flow-alpha` | Motion-aware depth warping |
+| `gmm` | `--gmm-components` (2–5) | Gaussian Mixture Model |
+| `savgol` | `--window-size` | Savitzky-Golay polynomial |
 
 ## Device & Precision
 
-- Default device: MPS (Apple Silicon) with automatic CPU fallback
-- FP16 (half precision) available via CLI flag for faster inference
-- `torch.compile()` supported for additional throughput
+- Default device: MPS (Apple Silicon) → CUDA → CPU fallback (`get_torch_device()`)
+- FP16 / AMP available for faster inference (`--inpaint-fp32` forces FP32 in stereo ML inpaint)
+- `--torch-compile` and `--low-memory` flags on `depth-pro-run`
 
 ## Output Format
 
-Depth maps are written as 16-bit PNG (0–65535 range, normalized within each batch).
+- Depth maps: 16-bit PNG (0–65535), normalized per batch; optional raw float32 metric `.npz` via `--save-npz`.
+- Encoded videos: H.264, CRF 18, `yuv420p`, written via piped `ffmpeg` (`open_ffmpeg_writer`).

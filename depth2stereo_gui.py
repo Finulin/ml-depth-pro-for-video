@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Einfache tkinter-Oberfläche für depth2stereo.sh"""
 
+import os
+import signal
 import subprocess
 import threading
 import tkinter as tk
@@ -20,13 +22,44 @@ NORM_MODE_CHOICES = ["global", "none"]
 ML_INPAINT_METHODS = {"forward_inpaint", "mlbw_inpaint"}
 
 
+def _terminate_process_tree(proc):
+    """Beendet den Prozess samt Kind-Prozessen (Shell → conda-Python → ffmpeg).
+
+    Adressiert die gesamte Prozessgruppe (POSIX; das Kind wird via
+    start_new_session=True zum Gruppenleiter) und eskaliert nach kurzem Timeout
+    von SIGTERM auf SIGKILL. Fällt notfalls auf proc.send_signal zurück.
+    """
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (AttributeError, ProcessLookupError, OSError):
+        pgid = None
+
+    def _sig(sig):
+        try:
+            if pgid is not None:
+                os.killpg(pgid, sig)
+            else:
+                proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+    _sig(signal.SIGTERM)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _sig(signal.SIGKILL)
+
+
 class Depth2StereoGUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("depth2stereo")
+        self.proc = None
+        self._cancelled = False
         self._build_ui()
         self._on_format_change()
         self._on_inpainting_change()
+        self._on_floating_window_change()
         self._on_mode_change()
         # Fenstergröße erst NACH dem UI-Aufbau festlegen. Wird die Breite vorab per
         # resizable(width=False) fixiert, übernimmt das Fenster auf macOS seine
@@ -39,16 +72,18 @@ class Depth2StereoGUI(tk.Tk):
         height = min(self.winfo_reqheight(), self.winfo_screenheight() - 120)
         self.geometry(f"{width}x{height}")
         self.resizable(False, True)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ── UI aufbauen ──────────────────────────────────────────────────────────
 
     def _build_ui(self):
         pad = {"padx": 8, "pady": 4}
         self.columnconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
 
-        # ── Modus + Eingabe ──
+        # ── Modus + Eingabe (volle Breite, beide Spalten) ──
         input_frame = ttk.LabelFrame(self, text="Eingabe")
-        input_frame.grid(row=0, column=0, sticky="ew", **pad)
+        input_frame.grid(row=0, column=0, columnspan=2, sticky="ew", **pad)
         input_frame.columnconfigure(1, weight=1)
 
         self.batch_mode = tk.BooleanVar(value=False)
@@ -79,9 +114,17 @@ class Depth2StereoGUI(tk.Tk):
                                            command=self._browse_depth)
         self.depth_browse_btn.grid(row=2, column=2, **pad)
 
-        # ── Stereo-Parameter ──
-        stereo = ttk.LabelFrame(self, text="Stereo")
-        stereo.grid(row=1, column=0, sticky="ew", **pad)
+        # ── Zwei Spalten für die Parameter-Panels (reduziert die Fensterhöhe) ──
+        left_col = ttk.Frame(self)
+        left_col.grid(row=1, column=0, sticky="new", **pad)
+        left_col.columnconfigure(0, weight=1)
+        right_col = ttk.Frame(self)
+        right_col.grid(row=1, column=1, sticky="new", **pad)
+        right_col.columnconfigure(0, weight=1)
+
+        # ── Stereo-Parameter (links) ──
+        stereo = ttk.LabelFrame(left_col, text="Stereo")
+        stereo.grid(row=0, column=0, sticky="ew")
         stereo.columnconfigure(1, weight=1)
 
         self.inpainting_var = tk.StringVar(value="geometric")
@@ -128,9 +171,9 @@ class Depth2StereoGUI(tk.Tk):
         ttk.Label(stereo, text="(leer = keine Begrenzung)", foreground="gray").grid(
             row=6, column=2, sticky="w", padx=4)
 
-        # ── Hole-Filling (nur ML-Inpaint) ──
-        self.holes_frame = ttk.LabelFrame(self, text="Hole-Filling (ML-Inpaint)")
-        self.holes_frame.grid(row=2, column=0, sticky="ew", **pad)
+        # ── Hole-Filling (nur ML-Inpaint, links unter Stereo) ──
+        self.holes_frame = ttk.LabelFrame(left_col, text="Hole-Filling (ML-Inpaint)")
+        self.holes_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         self.holes_frame.columnconfigure(1, weight=1)
 
         self.inner_dilation_var = tk.IntVar(value=0)
@@ -145,9 +188,9 @@ class Depth2StereoGUI(tk.Tk):
                   dict(textvariable=self.outer_dilation_var, from_=0, to=30,
                        increment=1, width=6))
 
-        # ── Ausgabe-Format ──
-        fmt_frame = ttk.LabelFrame(self, text="Ausgabe")
-        fmt_frame.grid(row=3, column=0, sticky="ew", **pad)
+        # ── Ausgabe-Format (rechts oben) ──
+        fmt_frame = ttk.LabelFrame(right_col, text="Ausgabe-Format")
+        fmt_frame.grid(row=0, column=0, sticky="ew")
         fmt_frame.columnconfigure(1, weight=1)
 
         self.format_var = tk.StringVar(value="half-sbs")
@@ -177,27 +220,48 @@ class Depth2StereoGUI(tk.Tk):
                   dict(textvariable=self.norm_mode_var, values=NORM_MODE_CHOICES,
                        state="readonly", width=22))
 
-        # ── Befehlsvorschau ──
+        # ── Floating Window (rechts unter Ausgabe-Format) ──
+        fw_frame = ttk.LabelFrame(right_col, text="Floating Window")
+        fw_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        fw_frame.columnconfigure(1, weight=1)
+
+        self.floating_window_var = tk.BooleanVar(value=False)
+        self.floating_window_var.trace_add(
+            "write", lambda *_: (self._on_floating_window_change(), self._update_command()))
+        ttk.Checkbutton(fw_frame, text="Floating Window in Ausgabe einbrennen",
+                        variable=self.floating_window_var).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+
+        self.fw_smoothing_var = tk.IntVar(value=12)
+        self.fw_smoothing_var.trace_add("write", lambda *_: self._update_command())
+        self.fw_smoothing_spin = self._row(
+            fw_frame, 1, "FW-Glättung (Frames):", ttk.Spinbox,
+            dict(textvariable=self.fw_smoothing_var, from_=1, to=120, width=20))
+
+        # ── Befehlsvorschau (volle Breite) ──
         cmd_frame = ttk.LabelFrame(self, text="Befehl")
-        cmd_frame.grid(row=4, column=0, sticky="ew", **pad)
+        cmd_frame.grid(row=2, column=0, columnspan=2, sticky="ew", **pad)
         cmd_frame.columnconfigure(0, weight=1)
         self.cmd_text = tk.Text(cmd_frame, height=3, wrap="word", state="disabled",
                                 font=("Menlo", 11), background="#f0f0f0",
                                 foreground="#1a1a1a")
         self.cmd_text.grid(row=0, column=0, sticky="ew", padx=6, pady=4)
 
-        # ── Buttons ──
+        # ── Buttons (volle Breite) ──
         btn_frame = ttk.Frame(self)
-        btn_frame.grid(row=5, column=0, sticky="e", **pad)
+        btn_frame.grid(row=3, column=0, columnspan=2, sticky="e", **pad)
         self.run_btn = ttk.Button(btn_frame, text="▶  Ausführen", command=self._run)
         self.run_btn.pack(side="right", padx=4)
+        self.cancel_btn = ttk.Button(btn_frame, text="■  Abbrechen", command=self._cancel,
+                                     state="disabled")
+        self.cancel_btn.pack(side="right", padx=4)
 
-        # ── Ausgabe ──
+        # ── Ausgabe-Log (volle Breite) ──
         out_frame = ttk.LabelFrame(self, text="Ausgabe")
-        out_frame.grid(row=6, column=0, sticky="nsew", **pad)
+        out_frame.grid(row=4, column=0, columnspan=2, sticky="nsew", **pad)
         out_frame.columnconfigure(0, weight=1)
         out_frame.rowconfigure(0, weight=1)
-        self.rowconfigure(6, weight=1)
+        self.rowconfigure(4, weight=1)
 
         self.output_text = tk.Text(out_frame, height=14, wrap="word",
                                    font=("Menlo", 11), state="disabled")
@@ -242,7 +306,7 @@ class Depth2StereoGUI(tk.Tk):
         else:
             path = filedialog.askopenfilename(
                 title="Videodatei wählen",
-                filetypes=[("Videodateien", "*.mp4 *.mov *.mkv"), ("Alle Dateien", "*.*")]
+                filetypes=[("Videodateien", "*.mp4 *.mov *.mkv"), ("Alle Dateien", "*")]
             )
         if path:
             self.input_var.set(path)
@@ -250,7 +314,7 @@ class Depth2StereoGUI(tk.Tk):
     def _browse_depth(self):
         path = filedialog.askopenfilename(
             title="Tiefendatei wählen",
-            filetypes=[("Tiefendaten", "*.npz *.mp4"), ("Alle Dateien", "*.*")]
+            filetypes=[("Tiefendaten", "*.npz *.mp4"), ("Alle Dateien", "*")]
         )
         if path:
             self.depth_var.set(path)
@@ -266,6 +330,10 @@ class Depth2StereoGUI(tk.Tk):
                 child.configure(state="normal" if is_ml_inpaint else "disabled")
             except tk.TclError:
                 pass
+
+    def _on_floating_window_change(self):
+        state = "normal" if self.floating_window_var.get() else "disabled"
+        self.fw_smoothing_spin.configure(state=state)
 
     def _build_command(self):
         target = self.input_var.get().strip()
@@ -296,6 +364,8 @@ class Depth2StereoGUI(tk.Tk):
         if self.inpainting_var.get() in ML_INPAINT_METHODS:
             cmd += ["--inner-dilation", str(self.inner_dilation_var.get())]
             cmd += ["--outer-dilation", str(self.outer_dilation_var.get())]
+        if self.floating_window_var.get():
+            cmd += ["--floating-window", "--fw-smoothing", str(self.fw_smoothing_var.get())]
         return cmd
 
     def _update_command(self):
@@ -321,6 +391,7 @@ class Depth2StereoGUI(tk.Tk):
             self._append_output(f"❌ Kein {label} ausgewählt.\n")
             return
 
+        self._cancelled = False
         self.run_btn.configure(state="disabled")
         self.output_text.configure(state="normal")
         self.output_text.delete("1.0", "end")
@@ -330,21 +401,53 @@ class Depth2StereoGUI(tk.Tk):
 
         def _worker():
             try:
+                # Eigene Prozessgruppe (start_new_session), damit der Abbrechen-Button
+                # den ganzen Baum (Shell + conda-Python + ffmpeg) beenden kann.
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1
+                    text=True, bufsize=1, start_new_session=True
                 )
+                self.proc = proc
+                self.after(0, self.cancel_btn.configure, {"state": "normal"})
                 for line in proc.stdout:
                     self.after(0, self._append_output, line)
                 proc.wait()
-                status = "✅ Fertig." if proc.returncode == 0 else f"❌ Fehler (Code {proc.returncode})."
+                if self._cancelled:
+                    status = "⏹ Abgebrochen."
+                else:
+                    status = "✅ Fertig." if proc.returncode == 0 else f"❌ Fehler (Code {proc.returncode})."
                 self.after(0, self._append_output, f"\n{status}\n")
             except Exception as e:
                 self.after(0, self._append_output, f"\n❌ {e}\n")
             finally:
+                self.proc = None
                 self.after(0, self.run_btn.configure, {"state": "normal"})
+                self.after(0, self.cancel_btn.configure, {"state": "disabled"})
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _cancel(self):
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        self._cancelled = True
+        self.cancel_btn.configure(state="disabled")
+        self._append_output("\n⏹ Abbruch angefordert – beende Prozesse …\n")
+        # Beenden im Thread, damit die UI nicht blockiert (SIGKILL-Eskalation wartet kurz).
+        threading.Thread(target=_terminate_process_tree, args=(proc,), daemon=True).start()
+
+    def _on_close(self):
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            self._cancelled = True
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (AttributeError, ProcessLookupError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        self.destroy()
 
 
 if __name__ == "__main__":

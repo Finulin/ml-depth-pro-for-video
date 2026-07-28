@@ -2,6 +2,7 @@
 import argparse
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -9,6 +10,8 @@ import cv2
 import numpy as np
 import torch
 from tqdm import tqdm
+
+from depth_pro.cli.floating_window import compute_fw_edge_widths
 
 _nunif_model_cache: dict = {}
 
@@ -335,12 +338,15 @@ def _load_nunif_stereo_model(method: str, divergence: float, device: torch.devic
         model.delta_output = True
 
     elif method == "forward_inpaint":
-        from iw3.forward_inpaint import ForwardInpaintImage
-        model = ForwardInpaintImage(device_id=-1)
+        # Temporales Video-Inpaint-Modell: verarbeitet 12-Frame-Sequenzen gebündelt
+        # und zeitlich konsistent (statt ForwardInpaintImage pro Einzelbild).
+        from iw3.forward_inpaint import ForwardInpaintVideo
+        model = ForwardInpaintVideo(device_id=-1)
 
     elif method == "mlbw_inpaint":
-        from iw3.mlbw_inpaint import MLBWInpaintImage
-        model = MLBWInpaintImage(device_id=-1)
+        # Temporales Video-Inpaint-Modell (MLBW Backward-Warp + Video-LightInpaint).
+        from iw3.mlbw_inpaint import MLBWInpaintVideo
+        model = MLBWInpaintVideo(device_id=-1)
 
     else:
         raise ValueError(f"Unbekannte nunif-Methode: {method}")
@@ -556,13 +562,10 @@ def run(args):
         writer = open_ffmpeg_writer(out_path, fps, out_w, out_h)
         writer_l = writer_r = None
 
-    use_nunif = args.inpainting in NUNIF_METHODS
-
-    print("🔄 Verarbeite Frames...")
-    for i in tqdm(range(n_frames)):
+    def _preprocess(i):
+        """Frame i vorverarbeiten → (rgb, depth_norm, pad_h, pad_w, fw_raw)."""
         rgb = video_frames[i]
         raw_depth = depths[i]
-
         if raw_depth.shape != (H, W):
             raw_depth = cv2.resize(raw_depth, (W, H), interpolation=cv2.INTER_LINEAR)
 
@@ -573,55 +576,142 @@ def run(args):
         if args.depth_near == "white":
             depth_norm = 1.0 - depth_norm
 
+        # Floating-Window-Breite (links, rechts GETRENNT) aus der ungepaddeten
+        # Near-Konvention-Tiefe (W×H) ableiten, vor edge_dilation/reflect_pad.
+        # Getrennte Kanten → das Auge ohne Randverletzung bleibt balkenfrei.
+        fw_raw = (compute_fw_edge_widths(depth_norm, args.divergence, args.convergence, W)
+                  if args.floating_window else (0.0, 0.0))
+
         depth_norm = apply_depth_edge_dilation(depth_norm, args.edge_dilation)
 
-        # Reflect-Padding vor Warp (optional)
         pad_h = pad_w = 0
         if args.reflect_pad:
             rgb, depth_norm, pad_h, pad_w = apply_reflect_pad_stereo(
                 rgb, depth_norm, args.reflect_pad_frac
             )
+        return rgb, depth_norm, pad_h, pad_w, fw_raw
 
-        if use_nunif:
-            left, right = apply_nunif_stereo(
-                rgb, depth_norm, args.inpainting,
-                args.divergence, args.convergence,
-                args.synthetic_view,
-                args.inner_dilation, args.outer_dilation,
-                args.max_width,
-                device,
-            )
-        else:
-            left, right, mask_l, mask_r = forward_warp_rgb(
-                rgb, depth_norm, args.divergence, args.convergence,
-                args.synthetic_view,
-            )
-            if args.inpainting == "geometric":
-                left = fill_holes_geometric(left, mask_l, "left")
-                right = fill_holes_geometric(right, mask_r, "right")
-            elif args.inpainting == "lama":
-                if mask_l.any():
-                    left = fill_holes_lama(left, mask_l)
-                if mask_r.any():
-                    right = fill_holes_lama(right, mask_r)
+    fw_smooth_l = 0.0
+    fw_smooth_r = 0.0
+    fw_smoothing = max(1, args.fw_smoothing)
 
-        # Reflect-Padding wieder abschneiden → Originalauflösung
+    def _smooth(raw, prev):
+        """Snap rein (sofort), Fade raus (langsam über N Frames) — wie floating_window.py."""
+        return raw if raw >= prev else max(raw, prev - prev / fw_smoothing)
+
+    def _apply_fw(left, right, fw_raw):
+        """Floating-Window-Balken (zeitlich geglättet) ins L/R-Augenpaar einbrennen.
+
+        Linke und rechte Kante werden unabhängig behandelt: der linke Balken (linkes
+        Auge, linke Kante) folgt der linken Randverletzung, der rechte Balken (rechtes
+        Auge, rechte Kante) der rechten. Liegt nur an einer Seite eine Verletzung vor,
+        bleibt das andere Auge balkenfrei. left/right liegen bereits in W×H vor.
+        """
+        nonlocal fw_smooth_l, fw_smooth_r
+        if not args.floating_window:
+            return left, right
+        fw_raw_l, fw_raw_r = fw_raw
+        fw_smooth_l = _smooth(fw_raw_l, fw_smooth_l)
+        fw_smooth_r = _smooth(fw_raw_r, fw_smooth_r)
+        fw_px_l = round(fw_smooth_l)
+        fw_px_r = round(fw_smooth_r)
+        if fw_px_l > 0:
+            left = left.copy()
+            left[:, :fw_px_l] = 0
+        if fw_px_r > 0:
+            right = right.copy()
+            right[:, W - fw_px_r:] = 0
+        return left, right
+
+    def _write_pair(left, right, pad_h, pad_w, fw_raw=(0.0, 0.0)):
+        """Reflect-Pad abschneiden, auf Originalauflösung skalieren und schreiben."""
         if pad_h > 0 or pad_w > 0:
             H_out, W_out = left.shape[:2]
             left  = left [pad_h:H_out - pad_h, pad_w:W_out - pad_w]
             right = right[pad_h:H_out - pad_h, pad_w:W_out - pad_w]
-
-        # Auf Originalauflösung skalieren falls nötig (nunif kann andere Ausgabegröße liefern)
         if left.shape[:2] != (H, W):
             left  = cv2.resize(left,  (W, H), interpolation=cv2.INTER_LINEAR)
             right = cv2.resize(right, (W, H), interpolation=cv2.INTER_LINEAR)
-
+        left, right = _apply_fw(left, right, fw_raw)
         if fmt == "lr":
             writer_l.stdin.write(left.tobytes())
             writer_r.stdin.write(right.tobytes())
         else:
             frame = make_output_frame(left, right, fmt, args.anaglyph_method)
             writer.stdin.write(frame.tobytes())
+
+    print("🔄 Verarbeite Frames...")
+
+    if args.inpainting in ("forward_inpaint", "mlbw_inpaint"):
+        # Temporale Video-Inpaint-Modelle (iw3 ForwardInpaintVideo / MLBWInpaintVideo):
+        # infer() liefert erst Ausgaben, wenn die interne 12-Frame-Queue voll ist;
+        # flush() leert den Rest. Reihenfolge == Eingabe, Gesamtzahl bleibt gleich.
+        model = _load_nunif_stereo_model(args.inpainting, args.divergence, device)
+        from nunif.device import autocast as nunif_autocast
+        model.reset()
+        use_amp = not args.inpaint_fp32
+        # MLBWInpaintVideo wendet AMP intern an (Parameter enable_amp); ForwardInpaintVideo
+        # nicht (dort steuert der externe autocast-Kontext, und flush() nimmt keine Argumente).
+        amp_kw = {"enable_amp": use_amp} if args.inpainting == "mlbw_inpaint" else {}
+
+        # FW-Breiten pro Eingabeframe puffern; die Inpaint-Modelle geben die Augen
+        # verzögert, aber in Eingabereihenfolge aus → FIFO pro emittiertem Frame.
+        fw_queue: deque = deque()
+
+        def _emit(left_t, right_t, pad_h, pad_w):
+            for b in range(left_t.shape[0]):
+                fw_raw = fw_queue.popleft() if fw_queue else (0.0, 0.0)
+                _write_pair(_to_uint8(left_t[b:b + 1]), _to_uint8(right_t[b:b + 1]),
+                            pad_h, pad_w, fw_raw)
+
+        pad_h = pad_w = 0
+        for i in tqdm(range(n_frames)):
+            rgb, depth_norm, pad_h, pad_w, fw_raw = _preprocess(i)
+            fw_queue.append(fw_raw)
+            c, d = _to_tensor(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), depth_norm, device)
+            with torch.inference_mode(), nunif_autocast(device=str(device), enabled=use_amp):
+                left, right = model.infer(
+                    c, d,
+                    divergence=args.divergence, convergence=args.convergence,
+                    synthetic_view=args.synthetic_view,
+                    inner_dilation=args.inner_dilation, outer_dilation=args.outer_dilation,
+                    max_width=args.max_width,
+                    **amp_kw,
+                )
+            if left is not None:
+                _emit(left, right, pad_h, pad_w)
+
+        with torch.inference_mode(), nunif_autocast(device=str(device), enabled=use_amp):
+            left, right = model.flush(**amp_kw)
+        if left is not None:
+            _emit(left, right, pad_h, pad_w)
+    else:
+        use_nunif = args.inpainting in NUNIF_METHODS
+        for i in tqdm(range(n_frames)):
+            rgb, depth_norm, pad_h, pad_w, fw_raw = _preprocess(i)
+            if use_nunif:
+                left, right = apply_nunif_stereo(
+                    rgb, depth_norm, args.inpainting,
+                    args.divergence, args.convergence,
+                    args.synthetic_view,
+                    args.inner_dilation, args.outer_dilation,
+                    args.max_width,
+                    device,
+                )
+            else:
+                left, right, mask_l, mask_r = forward_warp_rgb(
+                    rgb, depth_norm, args.divergence, args.convergence,
+                    args.synthetic_view,
+                )
+                if args.inpainting == "geometric":
+                    left = fill_holes_geometric(left, mask_l, "left")
+                    right = fill_holes_geometric(right, mask_r, "right")
+                elif args.inpainting == "lama":
+                    if mask_l.any():
+                        left = fill_holes_lama(left, mask_l)
+                    if mask_r.any():
+                        right = fill_holes_lama(right, mask_r)
+            _write_pair(left, right, pad_h, pad_w, fw_raw)
 
     if fmt == "lr":
         writer_l.stdin.close()
@@ -712,6 +802,9 @@ def main():
     parser.add_argument("--outer-dilation", type=int, default=0,
                         help="Hole-Maske NACH dem Inpainting aufblähen in Pixeln (Standard: 0). "
                              "Nur wirksam bei ML-Methoden (forward_inpaint, mlbw_inpaint).")
+    parser.add_argument("--inpaint-fp32", action="store_true",
+                        help="forward_inpaint/mlbw_inpaint in FP32 statt AMP/FP16 rechnen (langsamer, "
+                             "bit-genau). Standard: AMP/FP16 (iw3-Standardverhalten).")
     parser.add_argument("--reflect-pad", action="store_true",
                         help="Bildränder vor dem Warp spiegeln (reduziert Randartefakte beim "
                              "Inpainting). Nach dem Warp wird das Padding wieder entfernt.")
@@ -719,6 +812,16 @@ def main():
                         help="Padding-Größe als Bruchteil der Bildgröße (Standard: 0.0625 = 6.25%%).")
     parser.add_argument("--fps", type=str, default=None,
                         help="FPS überschreiben (Standard: aus Quellvideo)")
+    parser.add_argument("--floating-window", action="store_true",
+                        help="Floating Window direkt in die Ausgabe einbrennen: schwarze "
+                             "Randbalken, deren Breite pro Frame aus der Tiefenkarte abgeleitet "
+                             "wird (verhindert Fensterverletzungen am Bildrand). Die Balken "
+                             "werden auf die L/R-Augen gelegt, bevor das Ausgabeformat erzeugt "
+                             "wird — es entsteht keine separate Datei.")
+    parser.add_argument("--fw-smoothing", type=int, default=12,
+                        help="Zeitliche Glättung der Floating-Window-Balken in Frames: Balken "
+                             "erscheinen sofort, gleiten langsam aus (Standard: 12). Nur wirksam "
+                             "mit --floating-window.")
     run(parser.parse_args())
 
 

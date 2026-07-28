@@ -16,12 +16,16 @@ ARGUMENTE:
   video.mp4         Pfad zum Originalvideo. (Erforderlich im Einzel-Modus)
   verzeichnis/      Verzeichnis mit Videodateien. Batch-Modus: alle Videos werden
                     nacheinander mit den angegebenen Optionen verarbeitet.
-  ausgabe-prefix    Präfix für die Ausgabedatei(en). (Standard: <video>_stereo)
+  ausgabe-prefix    Präfix für die Ausgabedatei(en). (Standard: <basisname>_stereo)
 
-  Die Tiefendaten werden automatisch im selben Verzeichnis wie das Video gesucht:
-    1. <videoname>_depth.npz    (bevorzugt, aus video2depth.sh --save-npz)
-    2. <videoname>_depthmap.mp4
-    3. <videoname>_depth.mp4
+  Endet der RGB-Quellname auf _input (z.B. clip_input.mp4), wird dieses Suffix
+  für die Tiefen-Suche und die Ausgabe-Benennung entfernt → Basisname 'clip'.
+
+  Die Tiefendaten werden automatisch im selben Verzeichnis wie das Video gesucht
+  (<basisname> = Quellname ohne _input, mit Rückfall auf den vollen Namen):
+    1. <basisname>_depth.npz    (bevorzugt, aus video2depth.sh --save-npz)
+    2. <basisname>_depthmap.mp4
+    3. <basisname>_depth.mp4
   Mit --depth PATH kann stattdessen eine Tiefendatei explizit vorgegeben werden
   (überschreibt die automatische Suche; nur im Einzel-Modus).
 
@@ -67,6 +71,8 @@ OPTIONEN:
                                normalisierte/angepasste Depthmaps, NICHT für rohe NPZ.
   --norm-clip N     Perzentil zum Kürzen der globalen Skala (nur bei --norm-mode global,
                     Standard: 0.5). 0 = exaktes globales Min/Max.
+  --inpaint-fp32    forward_inpaint/mlbw_inpaint in FP32 statt AMP/FP16 (langsamer, bit-genau).
+                    Standard: AMP/FP16 (iw3-Standardverhalten).
   --max-width N     Maximale Breite für ML-Inferenz. Senkt Rechenaufwand stark
                       (z.B. --max-width 960 für halbe Auflösung).
                       Nur bei ML-Methoden (row_flow, mlbw_l4, forward_inpaint, mlbw_inpaint).
@@ -80,6 +86,11 @@ OPTIONEN:
   --reflect-pad     Bildränder vor dem Warp spiegeln (reduziert Randartefakte beim Inpainting).
                     Nach dem Warp wird das Padding automatisch wieder entfernt.
   --reflect-pad-frac F  Padding-Größe als Anteil der Bildgröße (Standard: 0.0625 = 6.25%%).
+  --floating-window   Floating Window direkt in die Ausgabe einbrennen: schwarze Randbalken,
+                      deren Breite pro Frame aus der Tiefenkarte abgeleitet wird (verhindert
+                      Fensterverletzungen am Bildrand). Keine separate Datei.
+  --fw-smoothing N    Zeitliche Glättung der FW-Balken in Frames: sofort rein, langsam raus
+                      (Standard: 12). Nur wirksam mit --floating-window.
   --fps N           FPS überschreiben (Standard: aus Quellvideo)
 
 BEISPIELE:
@@ -111,11 +122,11 @@ while [[ $# -gt 0 ]]; do
             DEPTH_OVERRIDE="$2"
             shift 2
             ;;
-        --format|--divergence|--convergence|--inpainting|--synthetic-view|--anaglyph-method|--depth-near|--norm-mode|--norm-clip|--max-width|--edge-dilation|--inner-dilation|--outer-dilation|--reflect-pad-frac|--fps)
+        --format|--divergence|--convergence|--inpainting|--synthetic-view|--anaglyph-method|--depth-near|--norm-mode|--norm-clip|--max-width|--edge-dilation|--inner-dilation|--outer-dilation|--reflect-pad-frac|--fps|--fw-smoothing)
             EXTRA_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --reflect-pad)
+        --reflect-pad|--inpaint-fp32|--floating-window)
             EXTRA_ARGS+=("$1")
             shift
             ;;
@@ -142,11 +153,18 @@ process_video() {
         return 1
     fi
 
-    local DIR_SOURCE VIDEO_NAME
+    local DIR_SOURCE VIDEO_NAME BASE_NAME
     DIR_SOURCE=$(dirname "$INPUT_VIDEO")
     VIDEO_NAME=$(basename "$INPUT_VIDEO" | cut -f 1 -d '.')
 
-    # Tiefendaten: expliziter Override (--depth) oder automatische Suche
+    # RGB-Quellvideos dürfen auf _input enden (z.B. clip_input.mp4). Für die
+    # Tiefen-Suche und die Ausgabe-Benennung wird dieses Suffix entfernt, damit
+    # clip_input.mp4 zu clip_depth.npz / clip_stereo… passt.
+    BASE_NAME="$VIDEO_NAME"
+    [[ "$BASE_NAME" == *_input ]] && BASE_NAME="${BASE_NAME%_input}"
+
+    # Tiefendaten: expliziter Override (--depth) oder automatische Suche.
+    # Kandidaten-Basisnamen: erst der um _input bereinigte, dann der volle Name.
     local DEPTH_FILE=""
     if [ -n "$DEPTH_OVERRIDE" ]; then
         if [ ! -f "$DEPTH_OVERRIDE" ]; then
@@ -154,24 +172,31 @@ process_video() {
             return 1
         fi
         DEPTH_FILE=$(realpath "$DEPTH_OVERRIDE")
-    elif [ -f "${DIR_SOURCE}/${VIDEO_NAME}_depth.npz" ]; then
-        DEPTH_FILE="${DIR_SOURCE}/${VIDEO_NAME}_depth.npz"
-    elif [ -f "${DIR_SOURCE}/${VIDEO_NAME}_depthmap.mp4" ]; then
-        DEPTH_FILE="${DIR_SOURCE}/${VIDEO_NAME}_depthmap.mp4"
-    elif [ -f "${DIR_SOURCE}/${VIDEO_NAME}_depth.mp4" ]; then
-        DEPTH_FILE="${DIR_SOURCE}/${VIDEO_NAME}_depth.mp4"
     else
-        echo "⚠️  Keine Tiefendaten gefunden für: $VIDEO_NAME — übersprungen."
-        echo "   Gesucht:"
-        echo "     ${DIR_SOURCE}/${VIDEO_NAME}_depth.npz"
-        echo "     ${DIR_SOURCE}/${VIDEO_NAME}_depthmap.mp4"
-        echo "     ${DIR_SOURCE}/${VIDEO_NAME}_depth.mp4"
-        return 1
+        local CANDIDATES=("$BASE_NAME")
+        [ "$BASE_NAME" != "$VIDEO_NAME" ] && CANDIDATES+=("$VIDEO_NAME")
+        local c
+        for c in "${CANDIDATES[@]}"; do
+            if   [ -f "${DIR_SOURCE}/${c}_depth.npz" ];    then DEPTH_FILE="${DIR_SOURCE}/${c}_depth.npz";    break
+            elif [ -f "${DIR_SOURCE}/${c}_depthmap.mp4" ]; then DEPTH_FILE="${DIR_SOURCE}/${c}_depthmap.mp4"; break
+            elif [ -f "${DIR_SOURCE}/${c}_depth.mp4" ];    then DEPTH_FILE="${DIR_SOURCE}/${c}_depth.mp4";    break
+            fi
+        done
+        if [ -z "$DEPTH_FILE" ]; then
+            echo "⚠️  Keine Tiefendaten gefunden für: $VIDEO_NAME — übersprungen."
+            echo "   Gesucht (Basisname: ${CANDIDATES[*]}):"
+            for c in "${CANDIDATES[@]}"; do
+                echo "     ${DIR_SOURCE}/${c}_depth.npz"
+                echo "     ${DIR_SOURCE}/${c}_depthmap.mp4"
+                echo "     ${DIR_SOURCE}/${c}_depth.mp4"
+            done
+            return 1
+        fi
     fi
     echo "📎 Tiefendaten: $(basename "$DEPTH_FILE")"
 
     if [ -z "$OUTPUT_PREFIX" ]; then
-        OUTPUT_PREFIX="${DIR_SOURCE}/${VIDEO_NAME}_stereo"
+        OUTPUT_PREFIX="${DIR_SOURCE}/${BASE_NAME}_stereo"
     fi
 
     depth2stereo -i "$INPUT_VIDEO" -d "$DEPTH_FILE" -o "$OUTPUT_PREFIX" "${EXTRA_ARGS[@]}"

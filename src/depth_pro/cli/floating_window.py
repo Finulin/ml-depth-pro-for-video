@@ -132,9 +132,9 @@ _DFW_MIN_PX   = 2    # Mindestbalkenbreite in Pixeln — unterhalb kein Balken (
 _DFW_MAX_FRAC = 0.07  # Maximale Balkenbreite: 7 % der Bildbreite
 
 
-def compute_fw_width(depth: np.ndarray, divergence_pct: float,
-                     convergence: float, W: int) -> int:
-    """Berechnet die FW-Balkenbreite direkt in Pixeln.
+def compute_fw_edge_widths(depth: np.ndarray, divergence_pct: float,
+                           convergence: float, W: int) -> Tuple[int, int]:
+    """Berechnet die FW-Balkenbreite pro Bildkante GETRENNT (links, rechts) in Pixeln.
 
     Formel:
       shift_px = (depth - convergence) * max_shift_px
@@ -144,6 +144,9 @@ def compute_fw_width(depth: np.ndarray, divergence_pct: float,
     Randband (max(16, W/40)): 95. Perzentil der positiven Shifts
     → robust gegen Einzelausreißer im Tiefenbild, reagiert aber auf
       einen echten nahenden Rand-Objekt-Bereich.
+
+    Beide Kanten werden unabhängig bewertet: Liegt nur an einer Bildkante eine
+    Verletzung vor, bleibt die andere Kante (und damit das andere Auge) balkenfrei.
     """
     max_shift_px = divergence_pct * 0.01 * W
     shift_px = (depth - convergence) * max_shift_px   # [H, W] in Pixeln
@@ -158,13 +161,25 @@ def compute_fw_width(depth: np.ndarray, divergence_pct: float,
             return 0.0
         return float(np.percentile(pos, 95))
 
-    violation_px = max(edge_violation(left_strip), edge_violation(right_strip))
-
-    if violation_px < _DFW_MIN_PX:
-        return 0
-
     max_px = int(W * _DFW_MAX_FRAC)
-    return min(round(violation_px), max_px)
+
+    def to_px(violation_px):
+        if violation_px < _DFW_MIN_PX:
+            return 0
+        return min(round(violation_px), max_px)
+
+    return to_px(edge_violation(left_strip)), to_px(edge_violation(right_strip))
+
+
+def compute_fw_width(depth: np.ndarray, divergence_pct: float,
+                     convergence: float, W: int) -> int:
+    """Maximale FW-Balkenbreite über beide Kanten (symmetrische Variante).
+
+    Beibehalten für Rückwärtskompatibilität; für getrennte Kanten siehe
+    compute_fw_edge_widths().
+    """
+    left_px, right_px = compute_fw_edge_widths(depth, divergence_pct, convergence, W)
+    return max(left_px, right_px)
 
 
 # ---------------------------------------------------------------------------
@@ -267,36 +282,41 @@ def run(args):
         writer = open_ffmpeg_writer(out_path, fps, W, H)
         writer_l = writer_r = None
 
-    fw_smooth = 0.0
+    fw_smooth_l = 0.0
+    fw_smooth_r = 0.0
     smoothing = max(1, args.smoothing)
+
+    def _smooth(raw, prev):
+        # Zeitliche Glättung: sofort rein (snap), langsam raus (fade über N Frames)
+        return raw if raw >= prev else max(raw, prev - prev / smoothing)
 
     print("🔄 Verarbeite Frames...")
     for i in tqdm(range(n_frames)):
         left = left_frames[i].copy()
         right = right_frames[i].copy()
 
-        # FW-Breite berechnen (in Pixeln, 0 = kein Balken)
+        # FW-Breite je Kante getrennt berechnen (in Pixeln, 0 = kein Balken):
+        # nur das Auge mit Randverletzung bekommt einen Balken.
         if depths is not None and i < len(depths):
             depth = depths[i]
             if depth.shape != (H, W):
                 depth = cv2.resize(depth, (W, H), interpolation=cv2.INTER_LINEAR)
-            fw_raw = float(compute_fw_width(depth, args.divergence, args.convergence, W))
+            fw_raw_l, fw_raw_r = compute_fw_edge_widths(
+                depth, args.divergence, args.convergence, W)
         else:
-            fw_raw = 0.0
+            fw_raw_l = fw_raw_r = 0.0
 
-        # Zeitliche Glättung: sofort rein (snap), langsam raus (fade über N Frames)
-        if fw_raw >= fw_smooth:
-            fw_smooth = fw_raw
-        else:
-            step = fw_smooth / smoothing
-            fw_smooth = max(fw_raw, fw_smooth - step)
+        fw_smooth_l = _smooth(fw_raw_l, fw_smooth_l)
+        fw_smooth_r = _smooth(fw_raw_r, fw_smooth_r)
 
-        fw_px = round(fw_smooth)
+        fw_px_l = round(fw_smooth_l)
+        fw_px_r = round(fw_smooth_r)
 
-        # Balken setzen
-        if fw_px > 0:
-            left[:, :fw_px] = 0
-            right[:, W - fw_px:] = 0
+        # Balken setzen — linke Kante ins linke Auge, rechte Kante ins rechte Auge
+        if fw_px_l > 0:
+            left[:, :fw_px_l] = 0
+        if fw_px_r > 0:
+            right[:, W - fw_px_r:] = 0
 
         if fmt == "lr":
             writer_l.stdin.write(left.tobytes())
