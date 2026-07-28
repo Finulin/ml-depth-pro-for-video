@@ -41,16 +41,40 @@ OPTIONEN:
                     'lr'         : Zwei separate Dateien (_L.mp4 / _R.mp4)
   --divergence N    Parallaxbetrag in % der Bildbreite. (Standard: 2.5)
   --convergence N   Nullparallax-Ebene 0.0–1.0. (Standard: 0.5)
+                    Bei --convergence-mode sod_v1 stattdessen die Position
+                    innerhalb des erkannten Motivs (0.5 = Motivmitte).
+  --convergence-mode M  Wie die Nullparallax-Ebene bestimmt wird:
+                    'constant' : Fester Wert aus --convergence (Standard)
+                    'sod_v1'   : Automatisch pro Frame — das iw3-Modell iw3_sod_v1
+                                 segmentiert das Hauptmotiv und legt die Ebene auf
+                                 dessen Tiefe. Sinnvoll bei wechselnder Motivdistanz.
+  --convergence-ema-decay F  EMA-Glättung der automatischen Konvergenz über die
+                    Frames (0.0 = keine, 0.99 = sehr träge). Standard: 0.9.
+                    Nur wirksam mit --convergence-mode sod_v1.
   --inpainting MODE Stereo-Methode / Hole-Filling:
                     'geometric'      : Direktionales Auffüllen + morphologisches Closing (Standard)
                     'lama'           : LaMa ML-Inpainting (pip install simple-lama-inpainting)
                     'none'           : Kein Auffüllen (Forward-Warp)
                     'row_flow'       : nunif RowFlowV3 ML-Backward-Warp (kein Ghosting)
+                    'row_flow_v3_sym': symmetrischer RowFlowV3, ca. 2x schneller
+                    'mlbw_l2'        : nunif MLBW-L2 Multi-Layer Backward-Warp
+                    'mlbw_l2s'       : kleines MLBW-L2 (weniger Speicher)
                     'mlbw_l4'        : nunif MLBW-L4 Multi-Layer Backward-Warp
+                    'mlbw_l4s'       : kleines MLBW-L4 (weniger Speicher)
                     'forward_inpaint': Forward-Warp + nunif LightInpaint V1
                     'mlbw_inpaint'   : MLBW Backward-Warp + nunif LightInpaint V1
+                    Die MLBW-Modelle sind bis Divergenz 10.0 trainiert (row_flow
+                      bis 5.0); das Level d1/d2/d3 wählt iw3 selbst.
                     ML-Methoden: nunif wird beim ersten Aufruf automatisch
                       nach ~/.cache/nunif_repo geklont.
+  --inpaint-model N Name eines alternativen Inpaint-Modells (Standard:
+                    light_inpaint_v1). Modelle werden in
+                    ~/.cache/nunif_repo/iw3/inpaint_models.yml definiert;
+                    Vorlage: inpaint_models.yml.sample im selben Verzeichnis.
+                    Nur bei forward_inpaint / mlbw_inpaint.
+  --update-nunif    Vor dem Lauf 'git pull' im nunif-Klon (~/.cache/nunif_repo)
+                    ausführen. Schlägt das fehl, wird mit dem vorhandenen
+                    Stand weitergearbeitet.
   --synthetic-view M  Welches Auge synthetisiert wird:
                     'both'  : Beide Augen (Standard)
                     'right' : Nur rechtes Auge, linkes = Original (schneller)
@@ -75,7 +99,7 @@ OPTIONEN:
                     Standard: AMP/FP16 (iw3-Standardverhalten).
   --max-width N     Maximale Breite für ML-Inferenz. Senkt Rechenaufwand stark
                       (z.B. --max-width 960 für halbe Auflösung).
-                      Nur bei ML-Methoden (row_flow, mlbw_l4, forward_inpaint, mlbw_inpaint).
+                      Nur bei ML-Methoden (row_flow*, mlbw_*, forward_inpaint, mlbw_inpaint).
   --edge-dilation N   Tiefenkanten-Dilation in Pixeln vor dem Stereo-Warp (Standard: 0).
                       Bläht Vordergrundbereiche in Hintergrundkanten hinein, reduziert
                       Säume im Stereobild. Empfohlen: 2–8 Pixel.
@@ -101,6 +125,8 @@ BEISPIELE:
   ./depth2stereo.sh video.mp4 --inpainting row_flow
   ./depth2stereo.sh video.mp4 --inpainting mlbw_inpaint --format anaglyph
   ./depth2stereo.sh video.mp4 --divergence 2.0 --convergence 0.4
+  ./depth2stereo.sh video.mp4 --convergence-mode sod_v1
+  ./depth2stereo.sh video.mp4 --inpainting mlbw_l2s --divergence 6.0
   ./depth2stereo.sh /Volumes/Videos/scenes/ --format anaglyph --inpainting mlbw_inpaint
 EOF
 }
@@ -122,11 +148,11 @@ while [[ $# -gt 0 ]]; do
             DEPTH_OVERRIDE="$2"
             shift 2
             ;;
-        --format|--divergence|--convergence|--inpainting|--synthetic-view|--anaglyph-method|--depth-near|--norm-mode|--norm-clip|--max-width|--edge-dilation|--inner-dilation|--outer-dilation|--reflect-pad-frac|--fps|--fw-smoothing)
+        --format|--divergence|--convergence|--convergence-mode|--convergence-ema-decay|--inpainting|--inpaint-model|--synthetic-view|--anaglyph-method|--depth-near|--norm-mode|--norm-clip|--max-width|--edge-dilation|--inner-dilation|--outer-dilation|--reflect-pad-frac|--fps|--fw-smoothing)
             EXTRA_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --reflect-pad|--inpaint-fp32|--floating-window)
+        --reflect-pad|--inpaint-fp32|--floating-window|--update-nunif)
             EXTRA_ARGS+=("$1")
             shift
             ;;

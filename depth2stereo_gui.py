@@ -11,13 +11,16 @@ from tkinter import filedialog, ttk
 
 SCRIPT = Path(__file__).parent / "depth2stereo.sh"
 
-INPAINTING_CHOICES = ["geometric", "none", "lama", "row_flow", "mlbw_l4",
+INPAINTING_CHOICES = ["geometric", "none", "lama",
+                      "row_flow", "row_flow_v3_sym",
+                      "mlbw_l2", "mlbw_l2s", "mlbw_l4", "mlbw_l4s",
                       "forward_inpaint", "mlbw_inpaint"]
 FORMAT_CHOICES = ["half-sbs", "full-sbs", "top-bottom", "anaglyph", "lr"]
 ANAGLYPH_CHOICES = ["dubois", "half-color", "color", "gray", "amber-blue", "wimmer"]
 SYNTHETIC_CHOICES = ["both", "right", "left"]
 DEPTH_NEAR_CHOICES = ["white", "black"]
 NORM_MODE_CHOICES = ["global", "none"]
+CONVERGENCE_MODE_CHOICES = ["constant", "sod_v1"]
 
 ML_INPAINT_METHODS = {"forward_inpaint", "mlbw_inpaint"}
 
@@ -59,6 +62,7 @@ class Depth2StereoGUI(tk.Tk):
         self._build_ui()
         self._on_format_change()
         self._on_inpainting_change()
+        self._on_convergence_mode_change()
         self._on_floating_window_change()
         self._on_mode_change()
         # Fenstergröße erst NACH dem UI-Aufbau festlegen. Wird die Breite vorab per
@@ -150,15 +154,32 @@ class Depth2StereoGUI(tk.Tk):
         self._slider_row(stereo, 3, "Konvergenz (0–1):", self.convergence_var,
                          from_=0.0, to=1.0, resolution=0.05)
 
+        # sod_v1: iw3s Salient-Object-Detection legt die Nullparallax-Ebene pro
+        # Frame aufs Hauptmotiv; der Konvergenz-Slider steuert dann die Position
+        # innerhalb des Motivs statt eine feste Tiefe.
+        self.convergence_mode_var = tk.StringVar(value="constant")
+        self.convergence_mode_var.trace_add(
+            "write", lambda *_: (self._on_convergence_mode_change(), self._update_command()))
+        self._row(stereo, 4, "Konvergenz-Modus:", ttk.Combobox,
+                  dict(textvariable=self.convergence_mode_var,
+                       values=CONVERGENCE_MODE_CHOICES, state="readonly", width=22))
+
+        self.convergence_ema_var = tk.DoubleVar(value=0.9)
+        self.convergence_ema_var.trace_add("write", lambda *_: self._update_command())
+        self.convergence_ema_spin = self._row(
+            stereo, 5, "Konvergenz-EMA:", ttk.Spinbox,
+            dict(textvariable=self.convergence_ema_var, from_=0.0, to=0.99,
+                 increment=0.05, width=6))
+
         self.edge_dilation_var = tk.IntVar(value=2)
         self.edge_dilation_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 4, "Edge Dilation (px):", ttk.Spinbox,
+        self._row(stereo, 6, "Edge Dilation (px):", ttk.Spinbox,
                   dict(textvariable=self.edge_dilation_var, from_=0, to=30,
                        increment=1, width=6))
 
         self.reflect_pad_frac_var = tk.StringVar(value="0.0625")
         self.reflect_pad_frac_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 5, "Reflect Pad (0=aus):", ttk.Combobox,
+        self._row(stereo, 7, "Reflect Pad (0=aus):", ttk.Combobox,
                   dict(textvariable=self.reflect_pad_frac_var,
                        values=["0", "0.03125", "0.0625", "0.09375", "0.125",
                                "0.15625", "0.1875", "0.21875", "0.25"],
@@ -166,10 +187,10 @@ class Depth2StereoGUI(tk.Tk):
 
         self.max_width_var = tk.StringVar(value="")
         self.max_width_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 6, "Max Width (px):", ttk.Entry,
+        self._row(stereo, 8, "Max Width (px):", ttk.Entry,
                   dict(textvariable=self.max_width_var, width=8))
         ttk.Label(stereo, text="(leer = keine Begrenzung)", foreground="gray").grid(
-            row=6, column=2, sticky="w", padx=4)
+            row=8, column=2, sticky="w", padx=4)
 
         # ── Hole-Filling (nur ML-Inpaint, links unter Stereo) ──
         self.holes_frame = ttk.LabelFrame(left_col, text="Hole-Filling (ML-Inpaint)")
@@ -187,6 +208,14 @@ class Depth2StereoGUI(tk.Tk):
         self._row(self.holes_frame, 1, "Outer Dilation (px):", ttk.Spinbox,
                   dict(textvariable=self.outer_dilation_var, from_=0, to=30,
                        increment=1, width=6))
+
+        # Alternative Inpaint-Gewichte aus iw3s inpaint_models.yml (leer = light_inpaint_v1)
+        self.inpaint_model_var = tk.StringVar(value="")
+        self.inpaint_model_var.trace_add("write", lambda *_: self._update_command())
+        self._row(self.holes_frame, 2, "Inpaint-Modell:", ttk.Entry,
+                  dict(textvariable=self.inpaint_model_var, width=20))
+        ttk.Label(self.holes_frame, text="(leer = light_inpaint_v1)",
+                  foreground="gray").grid(row=2, column=2, sticky="w", padx=4)
 
         # ── Ausgabe-Format (rechts oben) ──
         fmt_frame = ttk.LabelFrame(right_col, text="Ausgabe-Format")
@@ -331,6 +360,11 @@ class Depth2StereoGUI(tk.Tk):
             except tk.TclError:
                 pass
 
+    def _on_convergence_mode_change(self):
+        # Die EMA-Glättung greift nur bei der automatischen Konvergenz.
+        state = "normal" if self.convergence_mode_var.get() == "sod_v1" else "disabled"
+        self.convergence_ema_spin.configure(state=state)
+
     def _on_floating_window_change(self):
         state = "normal" if self.floating_window_var.get() else "disabled"
         self.fw_smoothing_spin.configure(state=state)
@@ -352,6 +386,9 @@ class Depth2StereoGUI(tk.Tk):
         cmd += ["--synthetic-view", self.synthetic_var.get()]
         cmd += ["--divergence", f"{self.divergence_var.get():.2f}"]
         cmd += ["--convergence", f"{self.convergence_var.get():.2f}"]
+        if self.convergence_mode_var.get() != "constant":
+            cmd += ["--convergence-mode", self.convergence_mode_var.get()]
+            cmd += ["--convergence-ema-decay", f"{self.convergence_ema_var.get():.2f}"]
         cmd += ["--depth-near", self.depth_near_var.get()]
         cmd += ["--norm-mode", self.norm_mode_var.get()]
         cmd += ["--edge-dilation", str(self.edge_dilation_var.get())]
@@ -364,6 +401,8 @@ class Depth2StereoGUI(tk.Tk):
         if self.inpainting_var.get() in ML_INPAINT_METHODS:
             cmd += ["--inner-dilation", str(self.inner_dilation_var.get())]
             cmd += ["--outer-dilation", str(self.outer_dilation_var.get())]
+            if self.inpaint_model_var.get().strip():
+                cmd += ["--inpaint-model", self.inpaint_model_var.get().strip()]
         if self.floating_window_var.get():
             cmd += ["--floating-window", "--fw-smoothing", str(self.fw_smoothing_var.get())]
         return cmd

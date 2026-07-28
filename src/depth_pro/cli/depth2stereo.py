@@ -621,6 +621,9 @@ def run(args):
     convergence_estimator = None
     if args.convergence_mode == "sod_v1":
         _check_nunif()
+        # iw3.models registriert SODV1 unter dem Namen "iw3.sod_v1" — ohne diesen
+        # Import scheitert load_model() im ConvergenceEstimator mit "Unknown model name".
+        import iw3.models  # noqa: F401
         from iw3.convergence_estimator import ConvergenceEstimator
         print("   Lade sod_v1-Modell (erste Ausführung lädt Gewichte herunter)...")
         convergence_estimator = ConvergenceEstimator(
@@ -856,9 +859,10 @@ def main():
                             "    ~/.cache/nunif_repo geklont (einmalig, ~400 MB)."
                         ))
     parser.add_argument("--inpaint-model", type=str, default=None,
-                        help="Name eines alternativen Inpaint-Modells aus iw3s\n"
-                             "inpaint_models.yml (Standard: light_inpaint_v1).\n"
-                             "Vorlage: iw3/inpaint_models.yml.sample im nunif-Repo.\n"
+                        help="Name eines alternativen Inpaint-Modells (Standard:\n"
+                             "light_inpaint_v1). Modelle werden in\n"
+                             "~/.cache/nunif_repo/iw3/inpaint_models.yml definiert;\n"
+                             "Vorlage: inpaint_models.yml.sample im selben Verzeichnis.\n"
                              "Nur wirksam bei forward_inpaint / mlbw_inpaint.")
     parser.add_argument("--update-nunif", action="store_true",
                         help="Vor dem Lauf 'git pull' im nunif-Klon ausführen\n"
@@ -934,6 +938,18 @@ def main():
     args = parser.parse_args()
     if args.update_nunif:
         _update_nunif()
+    if args.inpaint_model:
+        # Früh prüfen — sonst schlägt der Modellaufbau erst nach dem Dekodieren
+        # des kompletten Videos fehl.
+        _check_nunif()
+        from iw3.inpaint_utils import INPAINT_CONFIG_FILE, INPAINT_MODELS
+        if args.inpaint_model not in INPAINT_MODELS:
+            print(f"❌ Unbekanntes Inpaint-Modell '{args.inpaint_model}'. "
+                  f"Bekannt: {', '.join(sorted(INPAINT_MODELS))}.\n"
+                  f"   Weitere Modelle in {INPAINT_CONFIG_FILE} eintragen "
+                  f"(Vorlage: {_NUNIF_CACHE / 'iw3' / 'inpaint_models.yml.sample'}).",
+                  file=sys.stderr)
+            sys.exit(1)
     run(args)
 
 

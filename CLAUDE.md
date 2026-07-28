@@ -82,9 +82,14 @@ Input Image → Transform → DepthProEncoder → MultiresConvDecoder → Head �
 Warps the RGB frame by per-pixel disparity derived from depth to synthesize a second eye, then fills disocclusion holes. Two families of hole-fillers selected by `--inpainting`:
 
 - **Classic** (`none`, `geometric`, `lama`): forward-warp then directional/morphological fill or LaMa.
-- **nunif/iw3 ML** (`row_flow`, `mlbw_l4`, `forward_inpaint`, `mlbw_inpaint`): backward-warp / ML inpaint models loaded from the cloned nunif repo via `_ensure_nunif()` (clones to `~/.cache/nunif_repo`, adds it to `sys.path`, imports `nunif` + `iw3`). Models are cached in `_nunif_model_cache`. `--max-width` downscales for ML inference to save memory.
+- **nunif/iw3 ML backward-warp** (`row_flow`, `row_flow_v3_sym`, `mlbw_l2`, `mlbw_l2s`, `mlbw_l4`, `mlbw_l4s`): hole-free; the method name is passed straight to iw3's `create_stereo_model()`, which also picks the MLBW divergence level (d1/d2/d3) from `--divergence`. MLBW is trained up to divergence 10.0, row_flow up to 5.0; the `*s` variants are the small/low-memory models.
+- **nunif/iw3 ML inpaint** (`forward_inpaint`, `mlbw_inpaint`): temporal `ForwardInpaintVideo` / `MLBWInpaintVideo` (12-frame queue, `flush()` at the end). `--inpaint-model NAME` selects alternative weights from iw3's `inpaint_models.yml` (default `light_inpaint_v1`), so new upstream inpaint releases need no code change.
 
-Key controls: `--format` (half-sbs/full-sbs/top-bottom/anaglyph/lr), `--divergence` (parallax %), `--convergence` (zero-parallax plane), `--synthetic-view` (both/left/right), `--norm-mode` (`global` percentile-clipped scale over the whole clip vs `none`), `--depth-near` (which tone = near; `white` matches video2depth output), edge/inner/outer `--*-dilation`, `--reflect-pad`.
+All ML models are loaded from the cloned nunif repo via `_ensure_nunif()` (clones to `~/.cache/nunif_repo`, adds it to `sys.path`, imports `nunif` + `iw3`) and cached in `_nunif_model_cache` keyed by `(method, device, inpaint_model)`. The clone is never auto-updated — `--update-nunif` runs `git pull --ff-only`, and the clone's revision is printed on every ML run. `--max-width` downscales for ML inference to save memory.
+
+Key controls: `--format` (half-sbs/full-sbs/top-bottom/anaglyph/lr), `--divergence` (parallax %), `--convergence` (zero-parallax plane), `--convergence-mode` (`constant` vs `sod_v1` — iw3's salient-object-detection model picks the plane per frame from the main subject, smoothed by `--convergence-ema-decay`; with `sod_v1` the `--convergence` value means position *within* the subject), `--synthetic-view` (both/left/right), `--norm-mode` (`global` percentile-clipped scale over the whole clip vs `none`), `--depth-near` (which tone = near; `white` matches video2depth output), edge/inner/outer `--*-dilation`, `--reflect-pad`.
+
+The per-frame convergence is computed in `_preprocess()` before edge dilation and reflect padding, and is threaded through all three processing paths (temporal inpaint loop, `apply_nunif_stereo`, classic `forward_warp_rgb`).
 
 **Depth convention**: depth videos are stored inverted as `(1 - depth_norm) * 65535` (white = near); `load_depth_source()` inverts this back. `.npz` holds raw meters.
 
