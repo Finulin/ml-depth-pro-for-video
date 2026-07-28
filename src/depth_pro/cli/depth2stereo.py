@@ -250,23 +250,66 @@ def fill_holes_lama(eye: np.ndarray, mask: np.ndarray) -> np.ndarray:
 # nunif/iw3 ML-based stereo methods
 # ---------------------------------------------------------------------------
 #
-# Drei vollständige ML-Pipelines aus nunif/iw3:
+# Vollständige ML-Pipelines aus nunif/iw3:
 #
-#   row_flow    — RowFlowV3: ML-Backward-Warp (Window-Attention), keine Löcher
-#   mlbw_l4     — MLBW L4:  4-Layer Multi-Layer Backward Warp, keine Löcher
-#   forward_inpaint  — Forward-Warp + LightInpaint V1 (ML-Hole-Fill)
-#   mlbw_inpaint     — MLBW L2 Backward-Warp + LightInpaint V1
+# Backward-Warp (lochfrei, Modellname wird direkt an iw3s create_stereo_model gereicht):
+#   row_flow        — RowFlowV3: ML-Backward-Warp (Window-Attention)
+#   row_flow_v3_sym — symmetrische RowFlow-Variante, rund 2x schneller
+#   mlbw_l2         — MLBW L2: 2-Layer Multi-Layer Backward Warp (bis Divergenz 10.0)
+#   mlbw_l4         — MLBW L4: 4-Layer Multi-Layer Backward Warp (bis Divergenz 10.0)
+#   mlbw_l2s/l4s    — kleine Varianten von L2/L4, sparsamer im Speicher
 #
-# Voraussetzung: pip install git+https://github.com/nagadomi/nunif.git
+# Inpaint (Forward-/Backward-Warp + ML-Hole-Fill, temporal über Frame-Queue):
+#   forward_inpaint — Forward-Warp + LightInpaint V1
+#   mlbw_inpaint    — MLBW L2 Backward-Warp + LightInpaint V1
 #
 # Gewichte werden beim ersten Aufruf automatisch heruntergeladen (~/.cache/nunif/).
+# Das Divergenz-Level (d1/d2/d3) der MLBW-Modelle wählt iw3 selbst anhand --divergence.
 
-_NUNIF_WARP_MODELS = {"row_flow", "mlbw_l4"}
+_NUNIF_WARP_MODELS = {"row_flow", "row_flow_v3_sym", "mlbw_l2", "mlbw_l2s",
+                      "mlbw_l4", "mlbw_l4s"}
 _NUNIF_INPAINT_MODELS = {"forward_inpaint", "mlbw_inpaint"}
 NUNIF_METHODS = _NUNIF_WARP_MODELS | _NUNIF_INPAINT_MODELS
 
 
 _NUNIF_CACHE = Path.home() / ".cache" / "nunif_repo"
+
+
+def _nunif_revision() -> str:
+    """Kurzbeschreibung des geklonten nunif-Stands (Hash + Datum), '?' wenn unbekannt."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(_NUNIF_CACHE), "log", "-1",
+             "--format=%h vom %ad", "--date=short"],
+            capture_output=True, text=True, check=True,
+        )
+        return out.stdout.strip() or "?"
+    except (subprocess.CalledProcessError, OSError):
+        return "?"
+
+
+def _update_nunif():
+    """Aktualisiert den nunif-Klon per git pull.
+
+    Fehler (kein Netz, divergierter Branch) sind nicht fatal — dann wird mit dem
+    vorhandenen Stand weitergearbeitet.
+    """
+    if not (_NUNIF_CACHE / ".git").exists():
+        return  # noch nicht geklont — _ensure_nunif() holt gleich den frischen Stand
+    print(f"🔄 Aktualisiere nunif in {_NUNIF_CACHE} (aktuell {_nunif_revision()}) ...")
+    try:
+        subprocess.run(
+            ["git", "-C", str(_NUNIF_CACHE), "pull", "--ff-only", "--quiet"],
+            check=True, capture_output=True, text=True,
+        )
+        print(f"   -> jetzt {_nunif_revision()}")
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or e.stdout or "").strip().splitlines()
+        print(f"⚠️  nunif-Update fehlgeschlagen ({detail[-1] if detail else e}). "
+              f"Arbeite mit vorhandenem Stand {_nunif_revision()} weiter.", file=sys.stderr)
+    except OSError as e:
+        print(f"⚠️  nunif-Update fehlgeschlagen ({e}). "
+              f"Arbeite mit vorhandenem Stand weiter.", file=sys.stderr)
 
 
 def _ensure_nunif():
@@ -313,40 +356,46 @@ def _ensure_nunif():
         sys.exit(1)
 
 
+_nunif_revision_printed = False
+
+
 def _check_nunif():
+    global _nunif_revision_printed
     _ensure_nunif()
+    if not _nunif_revision_printed:
+        # Stand einmal ausgeben — ohne --update-nunif veraltet der Klon sonst still.
+        print(f"   nunif-Stand: {_nunif_revision()} (Update mit --update-nunif)")
+        _nunif_revision_printed = True
 
 
-def _load_nunif_stereo_model(method: str, divergence: float, device: torch.device):
+def _load_nunif_stereo_model(method: str, divergence: float, device: torch.device,
+                             inpaint_model: Optional[str] = None):
     """Lädt das passende nunif-Modell (mit internem Gewichte-Download)."""
     global _nunif_model_cache
-    key = (method, str(device))
+    key = (method, str(device), inpaint_model)
     if key in _nunif_model_cache:
         return _nunif_model_cache[key]
 
     _check_nunif()
     print(f"   Lade {method}-Modell (erste Ausführung lädt Gewichte herunter)...")
 
-    if method == "row_flow":
+    if method in _NUNIF_WARP_MODELS:
+        # iw3s Factory kennt alle Namen aus _NUNIF_WARP_MODELS direkt und wählt bei den
+        # MLBW-Modellen anhand der Divergenz selbst das Level d1/d2/d3.
         from iw3.stereo_model_factory import create_stereo_model
-        model = create_stereo_model("row_flow_v3", divergence=divergence, device_id=-1)
-        model.delta_output = True
-
-    elif method == "mlbw_l4":
-        from iw3.stereo_model_factory import create_stereo_model
-        model = create_stereo_model("mlbw_l4", divergence=divergence, device_id=-1)
+        model = create_stereo_model(method, divergence=divergence, device_id=-1)
         model.delta_output = True
 
     elif method == "forward_inpaint":
         # Temporales Video-Inpaint-Modell: verarbeitet 12-Frame-Sequenzen gebündelt
         # und zeitlich konsistent (statt ForwardInpaintImage pro Einzelbild).
         from iw3.forward_inpaint import ForwardInpaintVideo
-        model = ForwardInpaintVideo(device_id=-1)
+        model = ForwardInpaintVideo(name=inpaint_model, device_id=-1)
 
     elif method == "mlbw_inpaint":
         # Temporales Video-Inpaint-Modell (MLBW Backward-Warp + Video-LightInpaint).
         from iw3.mlbw_inpaint import MLBWInpaintVideo
-        model = MLBWInpaintVideo(device_id=-1)
+        model = MLBWInpaintVideo(name=inpaint_model, device_id=-1)
 
     else:
         raise ValueError(f"Unbekannte nunif-Methode: {method}")
@@ -378,9 +427,10 @@ def apply_nunif_stereo(rgb: np.ndarray, depth_norm: np.ndarray, method: str,
                        synthetic_view: str,
                        inner_dilation: int, outer_dilation: int,
                        max_width: Optional[int],
-                       device: torch.device) -> tuple:
+                       device: torch.device,
+                       inpaint_model: Optional[str] = None) -> tuple:
     """Erzeugt linkes und rechtes Auge via nunif/iw3 ML-Modell."""
-    model = _load_nunif_stereo_model(method, divergence, device)
+    model = _load_nunif_stereo_model(method, divergence, device, inpaint_model)
     # nunif erwartet RGB — Eingabe von ffmpeg ist BGR
     rgb_rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
     c, d = _to_tensor(rgb_rgb, depth_norm, device)
@@ -508,8 +558,10 @@ def run(args):
 
     print(f"📐 Video: {W}×{H} @ {fps} fps | Device: {device}")
     anaglyph_info = f" | Anaglyphe: {args.anaglyph_method}" if fmt == "anaglyph" else ""
+    conv_info = (f"{args.convergence} (fix)" if args.convergence_mode == "constant"
+                 else f"sod_v1 @ {args.convergence} (EMA {args.convergence_ema_decay})")
     print(f"🎛  Format: {fmt}{anaglyph_info} | Methode: {args.inpainting} | "
-          f"Auge: {args.synthetic_view} | Divergenz: {args.divergence}% | Konvergenz: {args.convergence}")
+          f"Auge: {args.synthetic_view} | Divergenz: {args.divergence}% | Konvergenz: {conv_info}")
 
     print("📂 Lade Tiefendaten...")
     depths = load_depth_source(args.depth)
@@ -562,8 +614,26 @@ def run(args):
         writer = open_ffmpeg_writer(out_path, fps, out_w, out_h)
         writer_l = writer_r = None
 
+    # Automatische Konvergenzebene (iw3 sod_v1): ein Salient-Object-Detection-Modell
+    # segmentiert pro Frame das Hauptmotiv; die Nullparallax-Ebene wird auf dessen
+    # Tiefe gelegt (--convergence steuert dabei die Position innerhalb des Motivs,
+    # 0.5 = Mitte). Die EMA glättet Sprünge zwischen den Frames.
+    convergence_estimator = None
+    if args.convergence_mode == "sod_v1":
+        _check_nunif()
+        from iw3.convergence_estimator import ConvergenceEstimator
+        print("   Lade sod_v1-Modell (erste Ausführung lädt Gewichte herunter)...")
+        convergence_estimator = ConvergenceEstimator(
+            args.convergence, device_id=-1,
+            enable_ema=True, decay=args.convergence_ema_decay,
+            compile=False,
+        )
+        convergence_estimator.device = device
+        convergence_estimator.model = convergence_estimator.model.to(device)
+        convergence_estimator.reset()
+
     def _preprocess(i):
-        """Frame i vorverarbeiten → (rgb, depth_norm, pad_h, pad_w, fw_raw)."""
+        """Frame i vorverarbeiten → (rgb, depth_norm, pad_h, pad_w, fw_raw, convergence)."""
         rgb = video_frames[i]
         raw_depth = depths[i]
         if raw_depth.shape != (H, W):
@@ -576,10 +646,18 @@ def run(args):
         if args.depth_near == "white":
             depth_norm = 1.0 - depth_norm
 
+        # Konvergenz bestimmen, solange die Tiefe noch ungepaddet und un-dilatiert
+        # ist — sod_v1 erwartet dieselbe [0,1]-Konvention wie der iw3-Backward-Warp.
+        if convergence_estimator is not None:
+            c_t, d_t = _to_tensor(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), depth_norm, device)
+            convergence = float(convergence_estimator(c_t, d_t).item())
+        else:
+            convergence = args.convergence
+
         # Floating-Window-Breite (links, rechts GETRENNT) aus der ungepaddeten
         # Near-Konvention-Tiefe (W×H) ableiten, vor edge_dilation/reflect_pad.
         # Getrennte Kanten → das Auge ohne Randverletzung bleibt balkenfrei.
-        fw_raw = (compute_fw_edge_widths(depth_norm, args.divergence, args.convergence, W)
+        fw_raw = (compute_fw_edge_widths(depth_norm, args.divergence, convergence, W)
                   if args.floating_window else (0.0, 0.0))
 
         depth_norm = apply_depth_edge_dilation(depth_norm, args.edge_dilation)
@@ -589,7 +667,7 @@ def run(args):
             rgb, depth_norm, pad_h, pad_w = apply_reflect_pad_stereo(
                 rgb, depth_norm, args.reflect_pad_frac
             )
-        return rgb, depth_norm, pad_h, pad_w, fw_raw
+        return rgb, depth_norm, pad_h, pad_w, fw_raw, convergence
 
     fw_smooth_l = 0.0
     fw_smooth_r = 0.0
@@ -646,7 +724,8 @@ def run(args):
         # Temporale Video-Inpaint-Modelle (iw3 ForwardInpaintVideo / MLBWInpaintVideo):
         # infer() liefert erst Ausgaben, wenn die interne 12-Frame-Queue voll ist;
         # flush() leert den Rest. Reihenfolge == Eingabe, Gesamtzahl bleibt gleich.
-        model = _load_nunif_stereo_model(args.inpainting, args.divergence, device)
+        model = _load_nunif_stereo_model(args.inpainting, args.divergence, device,
+                                         args.inpaint_model)
         from nunif.device import autocast as nunif_autocast
         model.reset()
         use_amp = not args.inpaint_fp32
@@ -666,13 +745,13 @@ def run(args):
 
         pad_h = pad_w = 0
         for i in tqdm(range(n_frames)):
-            rgb, depth_norm, pad_h, pad_w, fw_raw = _preprocess(i)
+            rgb, depth_norm, pad_h, pad_w, fw_raw, convergence = _preprocess(i)
             fw_queue.append(fw_raw)
             c, d = _to_tensor(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), depth_norm, device)
             with torch.inference_mode(), nunif_autocast(device=str(device), enabled=use_amp):
                 left, right = model.infer(
                     c, d,
-                    divergence=args.divergence, convergence=args.convergence,
+                    divergence=args.divergence, convergence=convergence,
                     synthetic_view=args.synthetic_view,
                     inner_dilation=args.inner_dilation, outer_dilation=args.outer_dilation,
                     max_width=args.max_width,
@@ -688,19 +767,20 @@ def run(args):
     else:
         use_nunif = args.inpainting in NUNIF_METHODS
         for i in tqdm(range(n_frames)):
-            rgb, depth_norm, pad_h, pad_w, fw_raw = _preprocess(i)
+            rgb, depth_norm, pad_h, pad_w, fw_raw, convergence = _preprocess(i)
             if use_nunif:
                 left, right = apply_nunif_stereo(
                     rgb, depth_norm, args.inpainting,
-                    args.divergence, args.convergence,
+                    args.divergence, convergence,
                     args.synthetic_view,
                     args.inner_dilation, args.outer_dilation,
                     args.max_width,
                     device,
+                    args.inpaint_model,
                 )
             else:
                 left, right, mask_l, mask_r = forward_warp_rgb(
-                    rgb, depth_norm, args.divergence, args.convergence,
+                    rgb, depth_norm, args.divergence, convergence,
                     args.synthetic_view,
                 )
                 if args.inpainting == "geometric":
@@ -738,10 +818,24 @@ def main():
     parser.add_argument("--divergence", type=float, default=2.5,
                         help="Parallaxbetrag in %% der Bildbreite (Standard: 2.5)")
     parser.add_argument("--convergence", type=float, default=0.5,
-                        help="Nullparallax-Ebene 0.0–1.0 (Standard: 0.5)")
+                        help="Nullparallax-Ebene 0.0–1.0 (Standard: 0.5).\n"
+                             "Bei --convergence-mode sod_v1 steuert der Wert stattdessen die\n"
+                             "Position INNERHALB des erkannten Motivs (0.5 = Motivmitte).")
+    parser.add_argument("--convergence-mode", type=str, choices=["constant", "sod_v1"],
+                        default="constant",
+                        help="Wie die Nullparallax-Ebene bestimmt wird:\n"
+                             "  constant : Fester Wert aus --convergence (Standard)\n"
+                             "  sod_v1   : Automatisch pro Frame — das nunif/iw3-Modell\n"
+                             "    iw3_sod_v1 segmentiert das Hauptmotiv und legt die Ebene\n"
+                             "    auf dessen Tiefe. Sinnvoll bei wechselnder Motivdistanz.")
+    parser.add_argument("--convergence-ema-decay", type=float, default=0.9,
+                        help="EMA-Glättung der automatischen Konvergenz über die Frames\n"
+                             "(0.0 = keine Glättung, 0.99 = sehr träge). Standard: 0.9.\n"
+                             "Nur wirksam bei --convergence-mode sod_v1.")
     parser.add_argument("--inpainting", type=str,
                         choices=["none", "geometric", "lama",
-                                 "row_flow", "mlbw_l4", "forward_inpaint", "mlbw_inpaint"],
+                                 "row_flow", "row_flow_v3_sym", "mlbw_l2", "mlbw_l2s",
+                                 "mlbw_l4", "mlbw_l4s", "forward_inpaint", "mlbw_inpaint"],
                         default="geometric",
                         help=(
                             "Stereo-Methode / Hole-Filling:\n"
@@ -749,12 +843,27 @@ def main():
                             "  geometric       Direktionales Auffüllen (Standard)\n"
                             "  lama            LaMa ML-Inpainting (pip install simple-lama-inpainting)\n"
                             "  row_flow        nunif RowFlowV3 ML-Backward-Warp (kein Ghosting)\n"
+                            "  row_flow_v3_sym symmetrischer RowFlowV3, ca. 2x schneller\n"
+                            "  mlbw_l2         nunif MLBW-L2 Multi-Layer Backward-Warp\n"
+                            "  mlbw_l2s        kleines MLBW-L2 (weniger Speicher)\n"
                             "  mlbw_l4         nunif MLBW-L4 Multi-Layer Backward-Warp\n"
+                            "  mlbw_l4s        kleines MLBW-L4 (weniger Speicher)\n"
                             "  forward_inpaint Forward-Warp + nunif LightInpaint V1\n"
                             "  mlbw_inpaint    MLBW Backward-Warp + nunif LightInpaint V1\n"
+                            "  Die MLBW-Modelle sind bis Divergenz 10.0 trainiert (row_flow bis 5.0);\n"
+                            "    das Level d1/d2/d3 wählt iw3 anhand --divergence selbst.\n"
                             "  ML-Methoden: nunif wird beim ersten Aufruf automatisch nach\n"
                             "    ~/.cache/nunif_repo geklont (einmalig, ~400 MB)."
                         ))
+    parser.add_argument("--inpaint-model", type=str, default=None,
+                        help="Name eines alternativen Inpaint-Modells aus iw3s\n"
+                             "inpaint_models.yml (Standard: light_inpaint_v1).\n"
+                             "Vorlage: iw3/inpaint_models.yml.sample im nunif-Repo.\n"
+                             "Nur wirksam bei forward_inpaint / mlbw_inpaint.")
+    parser.add_argument("--update-nunif", action="store_true",
+                        help="Vor dem Lauf 'git pull' im nunif-Klon ausführen\n"
+                             "(~/.cache/nunif_repo). Schlägt das fehl, wird mit dem\n"
+                             "vorhandenen Stand weitergearbeitet.")
     parser.add_argument("--synthetic-view", type=str,
                         choices=["both", "left", "right"], default="both",
                         help="Welches Auge synthetisiert wird:\n"
@@ -822,7 +931,10 @@ def main():
                         help="Zeitliche Glättung der Floating-Window-Balken in Frames: Balken "
                              "erscheinen sofort, gleiten langsam aus (Standard: 12). Nur wirksam "
                              "mit --floating-window.")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.update_nunif:
+        _update_nunif()
+    run(args)
 
 
 if __name__ == "__main__":
