@@ -9,6 +9,7 @@ from typing import Optional
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from depth_pro.cli.floating_window import compute_fw_edge_widths
@@ -415,6 +416,24 @@ def _to_tensor(rgb: np.ndarray, depth_norm: np.ndarray, device: torch.device):
     return c, d
 
 
+def _limit_width(c: torch.Tensor, d: torch.Tensor, max_width: Optional[int]):
+    """Skaliert RGB und Tiefe gemeinsam auf max_width herunter (BCHW, unverändert wenn kleiner).
+
+    Beide Tensoren MÜSSEN dieselbe Größe behalten: iw3s apply_divergence_nn_delta
+    leitet Warp-Grid und delta_scale aus der Tiefengröße ab und wendet sie aufs RGB
+    an. Gerade Kantenlängen wie in iw3s Inpaint-Pfad (forward_inpaint.py).
+    """
+    if max_width is None or c.shape[-1] <= max_width:
+        return c, d
+    new_w = max_width + (max_width % 2)
+    new_h = int((new_w / c.shape[-1]) * c.shape[-2])
+    new_h += new_h % 2
+    size = (new_h, new_w)
+    c = F.interpolate(c, size=size, mode="bilinear", antialias=True, align_corners=False)
+    d = F.interpolate(d, size=size, mode="bilinear", antialias=True, align_corners=False)
+    return c, d
+
+
 def _to_uint8(t: torch.Tensor) -> np.ndarray:
     """BCHW float32 [0,1] → HWC uint8 numpy (BGR)."""
     arr = t[0].permute(1, 2, 0).clamp(0, 1).mul(255).byte().cpu().numpy()
@@ -437,7 +456,10 @@ def apply_nunif_stereo(rgb: np.ndarray, depth_norm: np.ndarray, method: str,
 
     with torch.no_grad():
         if method in _NUNIF_WARP_MODELS:
-            # Backward-Warp: direkt über apply_divergence_nn_LR
+            # Backward-Warp: direkt über apply_divergence_nn_LR. Die Inpaint-Modelle
+            # verkleinern intern selbst; hier müssen wir es vorher tun.
+            # _write_pair skaliert das Ergebnis wieder hoch.
+            c, d = _limit_width(c, d, max_width)
             from iw3.backward_warp import apply_divergence_nn_LR
             left, right = apply_divergence_nn_LR(
                 model, c, d,
@@ -708,8 +730,14 @@ def run(args):
         """Reflect-Pad abschneiden, auf Originalauflösung skalieren und schreiben."""
         if pad_h > 0 or pad_w > 0:
             H_out, W_out = left.shape[:2]
-            left  = left [pad_h:H_out - pad_h, pad_w:W_out - pad_w]
-            right = right[pad_h:H_out - pad_h, pad_w:W_out - pad_w]
+            # pad_h/pad_w gelten für die volle Auflösung. Hat --max-width das Bild
+            # unterwegs verkleinert, muss das Padding mitskaliert werden — sonst
+            # wird um den Verkleinerungsfaktor zu viel abgeschnitten.
+            scale = W_out / (W + 2 * pad_w)
+            crop_h = round(pad_h * scale)
+            crop_w = round(pad_w * scale)
+            left  = left [crop_h:H_out - crop_h, crop_w:W_out - crop_w]
+            right = right[crop_h:H_out - crop_h, crop_w:W_out - crop_w]
         if left.shape[:2] != (H, W):
             left  = cv2.resize(left,  (W, H), interpolation=cv2.INTER_LINEAR)
             right = cv2.resize(right, (W, H), interpolation=cv2.INTER_LINEAR)
@@ -904,7 +932,9 @@ def main():
                         help="Maximale Breite für ML-Inferenz in Pixeln. Frames werden vor der "
                              "Verarbeitung skaliert und danach zurückskaliert. Senkt Speicher- "
                              "und Rechenaufwand deutlich (z.B. --max-width 960). "
-                             "Nur wirksam bei ML-Methoden.")
+                             "Wirkt bei allen ML-Methoden (row_flow*, mlbw_*, forward_inpaint, "
+                             "mlbw_inpaint); die klassischen Methoden (none, geometric, lama) "
+                             "rechnen immer in voller Auflösung.")
     parser.add_argument("--edge-dilation", type=int, default=0,
                         help="Tiefenkanten-Dilation in Pixeln vor dem Stereo-Warp (Standard: 0 = aus). "
                              "Bläht Vordergrundbereiche in Hintergrundkanten hinein und reduziert "

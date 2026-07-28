@@ -97,9 +97,12 @@ OPTIONEN:
                     Standard: 0.5). 0 = exaktes globales Min/Max.
   --inpaint-fp32    forward_inpaint/mlbw_inpaint in FP32 statt AMP/FP16 (langsamer, bit-genau).
                     Standard: AMP/FP16 (iw3-Standardverhalten).
-  --max-width N     Maximale Breite für ML-Inferenz. Senkt Rechenaufwand stark
+  --max-width N     Maximale Breite für ML-Inferenz. Frames werden vorher verkleinert
+                      und danach zurückskaliert. Senkt Rechenaufwand stark
                       (z.B. --max-width 960 für halbe Auflösung).
-                      Nur bei ML-Methoden (row_flow*, mlbw_*, forward_inpaint, mlbw_inpaint).
+                      Wirkt bei allen ML-Methoden (row_flow*, mlbw_*, forward_inpaint,
+                      mlbw_inpaint); die klassischen Methoden (none, geometric, lama)
+                      rechnen immer in voller Auflösung.
   --edge-dilation N   Tiefenkanten-Dilation in Pixeln vor dem Stereo-Warp (Standard: 0).
                       Bläht Vordergrundbereiche in Hintergrundkanten hinein, reduziert
                       Säume im Stereobild. Empfohlen: 2–8 Pixel.
