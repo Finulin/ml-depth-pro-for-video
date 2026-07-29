@@ -2,14 +2,82 @@
 """Einfache tkinter-Oberfläche für depth2stereo.sh"""
 
 import os
+import re
 import signal
 import subprocess
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
 SCRIPT = Path(__file__).parent / "depth2stereo.sh"
+
+# Fortschrittsmarken in der Ausgabe von depth2stereo.sh / depth2stereo.py.
+# tqdm schreibt zwar mit \r, Python uebersetzt das im Textmodus aber zu \n —
+# jede Aktualisierung kommt daher als eigene Zeile an.
+RE_TQDM = re.compile(r"^\s*\d+%\|.*\|\s*(\d+)/(\d+)\s*\[")       # ' 12%|█▏  | 3/26 [00:00<...'
+RE_BATCH_TOTAL = re.compile(r"Batch-Modus:\s*(\d+)\s*Videos")     # '📁 Batch-Modus: 12 Videos in …'
+RE_BATCH_FILE = re.compile(r"^\[(\d+)/(\d+)\]\s*(.*)$")           # '[3/12] clip.mp4'
+RE_FILE_DONE = re.compile(r"^✅ Fertig")
+
+
+def _probe_frame_count(path: Path):
+    """Frameanzahl eines Videos, oder None. Erst Container-Metadaten, dann Dauer x FPS."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=nb_frames,r_frame_rate,duration", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=20,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    vals = {}
+    for i, key in enumerate(("nb_frames", "r_frame_rate", "duration")):
+        if i < len(out):
+            vals[key] = out[i]
+    # ffprobe gibt die Felder in Deklarationsreihenfolge des Streams aus, die je nach
+    # Container abweicht — daher robust ueber alle Werte suchen statt fest indizieren.
+    frames = fps = duration = None
+    for v in out:
+        if "/" in v:
+            try:
+                num, den = v.split("/")
+                fps = float(num) / float(den) if float(den) else None
+            except ValueError:
+                pass
+        elif v.isdigit():
+            frames = frames or int(v)
+        else:
+            try:
+                duration = duration or float(v)
+            except ValueError:
+                pass
+    if frames:
+        return frames
+    if fps and duration:
+        return int(round(fps * duration))
+    return None
+
+
+def _batch_video_files(directory: Path):
+    """Videodateien wie depth2stereo.sh sie im Batch auswaehlt (Depthmaps gefiltert)."""
+    files = [p for p in directory.iterdir()
+             if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv")]
+    files = [p for p in files
+             if not (p.name.endswith("_depthmap.mp4") or p.name.endswith("_depth.mp4"))]
+    return sorted(files, key=lambda p: str(p))
+
+
+def _format_duration(seconds: float) -> str:
+    """Restzeit kompakt und lesbar: '2 h 05 min', '3 min 20 s', '45 s'."""
+    seconds = max(0, int(round(seconds)))
+    if seconds >= 3600:
+        return f"{seconds // 3600} h {(seconds % 3600) // 60:02d} min"
+    if seconds >= 60:
+        return f"{seconds // 60} min {seconds % 60:02d} s"
+    return f"{seconds} s"
 
 INPAINTING_CHOICES = ["geometric", "none", "lama",
                       "row_flow", "row_flow_v3_sym",
@@ -64,6 +132,8 @@ class Depth2StereoGUI(tk.Tk):
         self._on_inpainting_change()
         self._on_convergence_mode_change()
         self._on_floating_window_change()
+        self._reset_progress()
+        self.progress_text_var.set("Bereit.")
         self._on_mode_change()
         # Fenstergröße erst NACH dem UI-Aufbau festlegen. Wird die Breite vorab per
         # resizable(width=False) fixiert, übernimmt das Fenster auf macOS seine
@@ -289,12 +359,26 @@ class Depth2StereoGUI(tk.Tk):
                                      state="disabled")
         self.cancel_btn.pack(side="right", padx=4)
 
+        # ── Fortschritt (volle Breite) ──
+        prog_frame = ttk.LabelFrame(self, text="Fortschritt")
+        prog_frame.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
+        prog_frame.columnconfigure(0, weight=1)
+
+        self.progress_var = tk.DoubleVar(value=0.0)
+        self.progress_bar = ttk.Progressbar(prog_frame, mode="determinate",
+                                            maximum=100.0, variable=self.progress_var)
+        self.progress_bar.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
+
+        self.progress_text_var = tk.StringVar(value="Bereit.")
+        ttk.Label(prog_frame, textvariable=self.progress_text_var).grid(
+            row=1, column=0, sticky="w", padx=8, pady=(0, 6))
+
         # ── Ausgabe-Log (volle Breite) ──
         out_frame = ttk.LabelFrame(self, text="Ausgabe")
-        out_frame.grid(row=4, column=0, columnspan=2, sticky="nsew", **pad)
+        out_frame.grid(row=5, column=0, columnspan=2, sticky="nsew", **pad)
         out_frame.columnconfigure(0, weight=1)
         out_frame.rowconfigure(0, weight=1)
-        self.rowconfigure(4, weight=1)
+        self.rowconfigure(5, weight=1)
 
         self.output_text = tk.Text(out_frame, height=14, wrap="word",
                                    font=("Menlo", 11), state="disabled")
@@ -427,6 +511,211 @@ class Depth2StereoGUI(tk.Tk):
         self.output_text.see("end")
         self.output_text.configure(state="disabled")
 
+    def _probe_batch(self, directory):
+        """Frameanzahlen aller Batch-Videos ermitteln (Hintergrund-Thread)."""
+        try:
+            mapping = {}
+            for p in _batch_video_files(directory):
+                if self.proc is None and mapping:
+                    return          # Lauf schon beendet/abgebrochen
+                n = _probe_frame_count(p)
+                if n:
+                    mapping[p.name] = n
+            if mapping:
+                self.after(0, self._set_frame_map, mapping)
+        except OSError:
+            pass                    # Restzeit faellt auf die Ersatzschaetzung zurueck
+
+    def _handle_line(self, line):
+        """Eine Ausgabezeile: Fortschritt auswerten, Rest ins Log."""
+        if not self._parse_progress(line):
+            self._append_output(line)
+
+    # ── Fortschritt ──────────────────────────────────────────────────────────
+
+    def _reset_progress(self):
+        now = time.monotonic()
+        self._prog_t0 = now
+        self._prog_files_total = None   # im Batch erst mit der Kopfzeile bekannt
+        self._prog_file_idx = 1
+        self._prog_file_name = ""
+        self._prog_frame = (0, 0)
+        self._prog_frac_in_file = 0.0
+        self._prog_file_t0 = now        # Beginn der aktuellen Datei
+        self._prog_frames_t0 = None     # Beginn der Frame-Schleife der aktuellen Datei
+        self._prog_rate = None          # geglaettete Sekunden pro Frame
+        self._prog_file_durations = []  # Wanduhr-Dauer abgeschlossener Dateien
+        self._prog_preludes = []        # Vorlauf je Datei (Modell laden, dekodieren)
+        self._prog_frame_map = {}       # Dateiname -> Frameanzahl (vorab per ffprobe)
+        self._prog_seen_names = []      # bereits begonnene Dateien, in Reihenfolge
+        self.progress_var.set(0.0)
+        self.progress_text_var.set("Vorbereitung …")
+
+    def _start_file(self, now):
+        """Zaehler auf eine neue Batch-Datei umstellen."""
+        if self._prog_frac_in_file > 0:
+            self._prog_file_durations.append(now - self._prog_file_t0)
+        if self._prog_frames_t0 is not None:
+            self._prog_preludes.append(self._prog_frames_t0 - self._prog_file_t0)
+        self._prog_file_t0 = now
+        self._prog_frames_t0 = None
+        self._prog_frac_in_file = 0.0
+        self._prog_frame = (0, 0)
+
+    def _set_frame_map(self, mapping):
+        """Vorab ermittelte Frameanzahlen uebernehmen (aus dem Probe-Thread).
+
+        Die Probe laeuft parallel zum Start des Prozesses, es koennen also schon
+        Dateien gemeldet worden sein — die werden ueber _prog_seen_names mitgezaehlt.
+        """
+        self._prog_frame_map = mapping
+        self._update_progress_ui()
+
+    def _parse_progress(self, line):
+        """Wertet eine Ausgabezeile aus. True = reine Fortschrittszeile (nicht ins Log)."""
+        stripped = line.rstrip("\n")
+
+        now = time.monotonic()
+
+        m = RE_TQDM.match(stripped)
+        if m:
+            cur, total = int(m.group(1)), int(m.group(2))
+            if self._prog_frames_t0 is None:
+                # Erste tqdm-Zeile: ab hier laeuft die eigentliche Frame-Schleife.
+                # Alles davor (Modell laden, Video dekodieren) darf nicht in die
+                # Frame-Rate einfliessen, sonst wird die Restzeit zu gross.
+                self._prog_frames_t0 = now
+            elif cur > 0:
+                rate = (now - self._prog_frames_t0) / cur
+                self._prog_rate = (rate if self._prog_rate is None
+                                   else 0.7 * self._prog_rate + 0.3 * rate)
+            self._prog_frame = (cur, total)
+            self._prog_frac_in_file = cur / total if total else 0.0
+            self._update_progress_ui()
+            return True   # tqdm-Zeilen wuerden das Log sonst zumuellen
+
+        m = RE_BATCH_TOTAL.search(stripped)
+        if m:
+            self._prog_files_total = int(m.group(1))
+            self._update_progress_ui()
+            return False
+
+        m = RE_BATCH_FILE.match(stripped)
+        if m:
+            self._start_file(now)
+            self._prog_file_idx = int(m.group(1))
+            self._prog_files_total = int(m.group(2))
+            self._prog_file_name = m.group(3).strip()
+            self._prog_seen_names.append(self._prog_file_name)
+            self._update_progress_ui()
+            return False
+
+        if RE_FILE_DONE.match(stripped):
+            # Die letzte tqdm-Zeile kann vor 100 % stehen — Datei sauber abschliessen.
+            self._prog_frac_in_file = 1.0
+            self._update_progress_ui()
+            return False
+
+        return False
+
+    def _overall_fraction(self):
+        """Gesamtfortschritt 0…1 ueber alle Dateien des Laufs.
+
+        Mit bekannten Frameanzahlen nach Frames gewichtet — sonst zeigte der Balken
+        nach einer kurzen Datei denselben Wert wie nach einer langen.
+        """
+        total_frames = sum(self._prog_frame_map.values())
+        if total_frames and self._prog_seen_names:
+            done = sum(self._prog_frame_map.get(n, 0) for n in self._prog_seen_names[:-1])
+            cur, total = self._prog_frame
+            # Bei unbekannter Datei (nicht in der Probe) auf den Anteil zurueckfallen.
+            cur_frames = cur if total else 0
+            if self._prog_frac_in_file >= 1.0:
+                cur_frames = self._prog_frame_map.get(self._prog_seen_names[-1], cur)
+            return min(1.0, (done + cur_frames) / total_frames)
+
+        total_files = self._prog_files_total or 1
+        done_files = max(0, self._prog_file_idx - 1)
+        return min(1.0, (done_files + self._prog_frac_in_file) / total_files)
+
+    def _update_progress_ui(self):
+        frac = self._overall_fraction()
+        self.progress_var.set(frac * 100.0)
+
+        parts = []
+        if self._prog_files_total and self._prog_files_total > 1:
+            parts.append(f"Datei {self._prog_file_idx}/{self._prog_files_total}")
+            if self._prog_file_name:
+                parts.append(self._prog_file_name)
+        cur, total = self._prog_frame
+        if total:
+            parts.append(f"Frame {cur}/{total}")
+        parts.append(f"{frac * 100:.0f} %")
+
+        remaining = self._estimate_remaining()
+        parts.append(f"noch ca. {_format_duration(remaining)}" if remaining is not None
+                     else "Restzeit wird geschätzt …")
+
+        self.progress_text_var.set("  ·  ".join(parts))
+
+    def _estimate_remaining(self):
+        """Restzeit in Sekunden, oder None solange die Datenlage zu duenn ist.
+
+        Rest der laufenden Datei aus der gemessenen Frame-Rate; noch nicht
+        begonnene Dateien aus der mittleren Dauer der bereits fertigen (und
+        ersatzweise aus der Hochrechnung der laufenden).
+        """
+        now = time.monotonic()
+        cur, total = self._prog_frame
+        if self._prog_rate is None:
+            return None
+        if not total:
+            # Zwischen zwei Batch-Dateien: die Frameanzahl der neuen ist noch nicht
+            # gemeldet. Mit der Probe ist sie trotzdem bekannt — sonst gaebe es hier
+            # bei jedem Dateiwechsel eine Luecke in der Anzeige.
+            total = self._prog_frame_map.get(self._prog_file_name, 0)
+            if not total:
+                return None
+
+        remaining = (total - cur) * self._prog_rate
+
+        files_total = self._prog_files_total or 1
+        files_left = files_total - self._prog_file_idx
+        if files_left <= 0:
+            return remaining
+
+        prelude = (self._prog_frames_t0 or now) - self._prog_file_t0
+        avg_prelude = (sum(self._prog_preludes) / len(self._prog_preludes)
+                       if self._prog_preludes else prelude)
+
+        # Frames der noch gar nicht begonnenen Dateien = alle minus die bereits
+        # gemeldeten (die laufende eingeschlossen, deren Rest oben schon zaehlt).
+        seen = sum(self._prog_frame_map.get(n, 0) for n in self._prog_seen_names)
+        unseen_frames = sum(self._prog_frame_map.values()) - seen
+        if self._prog_frame_map and unseen_frames > 0:
+            # Frameanzahlen der noch offenen Dateien sind bekannt (ffprobe vorab) —
+            # damit stimmt die Restzeit auch bei stark unterschiedlich langen Clips.
+            remaining += unseen_frames * self._prog_rate + files_left * avg_prelude
+        else:
+            # Ersatzweise: mittlere Dauer der fertigen Dateien, sonst die laufende
+            # aus ihren Bestandteilen. Nicht (Dauer/Fortschritt) — das wuerde den
+            # einmaligen Vorlauf mit hochskalieren.
+            avg = (sum(self._prog_file_durations) / len(self._prog_file_durations)
+                   if self._prog_file_durations else prelude + total * self._prog_rate)
+            remaining += files_left * avg
+
+        return remaining
+
+    def _finish_progress(self, ok):
+        if ok:
+            self.progress_var.set(100.0)
+            elapsed = time.monotonic() - self._prog_t0
+            self.progress_text_var.set(f"Fertig in {_format_duration(elapsed)}.")
+        else:
+            self.progress_text_var.set(
+                f"Abgebrochen bei {self._overall_fraction() * 100:.0f} %."
+            )
+
     def _run(self):
         cmd = self._build_command()
         if not cmd:
@@ -439,8 +728,17 @@ class Depth2StereoGUI(tk.Tk):
         self.output_text.configure(state="normal")
         self.output_text.delete("1.0", "end")
         self.output_text.configure(state="disabled")
+        self._reset_progress()
         mode_label = "Batch" if self.batch_mode.get() else "Einzeldatei"
         self._append_output(f"▶ {mode_label}: {Path(cmd[1]).name} …\n\n")
+
+        if self.batch_mode.get():
+            # Frameanzahlen der Batch-Dateien nebenher ermitteln. Ohne sie muesste die
+            # Restzeit annehmen, alle Dateien seien gleich lang — bei gemischten
+            # Laengen liegt sie damit anfangs weit daneben. Laeuft nebenlaeufig, der
+            # Prozess startet sofort; bis die Werte da sind greift der Ersatzpfad.
+            threading.Thread(target=self._probe_batch, args=(Path(cmd[1]),),
+                             daemon=True).start()
 
         def _worker():
             try:
@@ -453,13 +751,17 @@ class Depth2StereoGUI(tk.Tk):
                 self.proc = proc
                 self.after(0, self.cancel_btn.configure, {"state": "normal"})
                 for line in proc.stdout:
-                    self.after(0, self._append_output, line)
+                    # Auswertung im GUI-Thread, damit Fortschrittszustand und
+                    # Widgets nicht aus zwei Threads angefasst werden.
+                    self.after(0, self._handle_line, line)
                 proc.wait()
+                ok = not self._cancelled and proc.returncode == 0
                 if self._cancelled:
                     status = "⏹ Abgebrochen."
                 else:
                     status = "✅ Fertig." if proc.returncode == 0 else f"❌ Fehler (Code {proc.returncode})."
                 self.after(0, self._append_output, f"\n{status}\n")
+                self.after(0, self._finish_progress, ok)
             except Exception as e:
                 self.after(0, self._append_output, f"\n❌ {e}\n")
             finally:
