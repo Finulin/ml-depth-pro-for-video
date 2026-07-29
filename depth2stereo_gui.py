@@ -131,34 +131,42 @@ class Depth2StereoGUI(tk.Tk):
         stereo.grid(row=0, column=0, sticky="ew")
         stereo.columnconfigure(1, weight=1)
 
+        # Ganz oben, weil die Tiefenkonvention der Quelle festlegt, wie alle
+        # folgenden Parameter überhaupt zu lesen sind.
+        self.depth_near_var = tk.StringVar(value="white")
+        self.depth_near_var.trace_add("write", lambda *_: self._update_command())
+        self._row(stereo, 0, "Tiefe: hell = nah:", ttk.Combobox,
+                  dict(textvariable=self.depth_near_var, values=DEPTH_NEAR_CHOICES,
+                       state="readonly", width=22))
+
         self.inpainting_var = tk.StringVar(value="mlbw_inpaint")
         self.inpainting_var.trace_add("write", lambda *_: (self._on_inpainting_change(),
                                                             self._update_command()))
-        self._row(stereo, 0, "Inpainting:", ttk.Combobox,
+        self._row(stereo, 1, "Inpainting:", ttk.Combobox,
                   dict(textvariable=self.inpainting_var, values=INPAINTING_CHOICES,
                        state="readonly", width=22))
 
         self.synthetic_var = tk.StringVar(value="right")
         self.synthetic_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 1, "Synthetisches Auge:", ttk.Combobox,
+        self._row(stereo, 2, "Synthetisches Auge:", ttk.Combobox,
                   dict(textvariable=self.synthetic_var, values=SYNTHETIC_CHOICES,
                        state="readonly", width=22))
 
         self.divergence_var = tk.DoubleVar(value=1.5)
         self.divergence_var.trace_add("write", lambda *_: self._update_command())
-        self._slider_row(stereo, 2, "Divergenz (%):", self.divergence_var,
+        self._slider_row(stereo, 3, "Divergenz (%):", self.divergence_var,
                          from_=0.0, to=6.0, resolution=0.1)
 
         self.convergence_var = tk.DoubleVar(value=0.5)
         self.convergence_var.trace_add("write", lambda *_: self._update_command())
-        self._slider_row(stereo, 3, "Konvergenz (0–1):", self.convergence_var,
+        self._slider_row(stereo, 4, "Konvergenz (0–1):", self.convergence_var,
                          from_=0.0, to=1.0, resolution=0.05)
 
         # Steht vor dem Konvergenz-Modus, weil die Normalisierung die Skala festlegt,
         # in der der Konvergenzwert überhaupt erst eine Bedeutung hat.
         self.norm_mode_var = tk.StringVar(value="global")
         self.norm_mode_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 4, "Tiefen-Normalisierung:", ttk.Combobox,
+        self._row(stereo, 5, "Tiefen-Normalisierung:", ttk.Combobox,
                   dict(textvariable=self.norm_mode_var, values=NORM_MODE_CHOICES,
                        state="readonly", width=22))
 
@@ -168,26 +176,26 @@ class Depth2StereoGUI(tk.Tk):
         self.convergence_mode_var = tk.StringVar(value="sod_v1")
         self.convergence_mode_var.trace_add(
             "write", lambda *_: (self._on_convergence_mode_change(), self._update_command()))
-        self._row(stereo, 5, "Konvergenz-Modus:", ttk.Combobox,
+        self._row(stereo, 6, "Konvergenz-Modus:", ttk.Combobox,
                   dict(textvariable=self.convergence_mode_var,
                        values=CONVERGENCE_MODE_CHOICES, state="readonly", width=22))
 
         self.convergence_ema_var = tk.DoubleVar(value=0.9)
         self.convergence_ema_var.trace_add("write", lambda *_: self._update_command())
         self.convergence_ema_spin = self._row(
-            stereo, 6, "Konvergenz-EMA:", ttk.Spinbox,
+            stereo, 7, "Konvergenz-EMA:", ttk.Spinbox,
             dict(textvariable=self.convergence_ema_var, from_=0.0, to=0.99,
                  increment=0.05, width=6))
 
         self.edge_dilation_var = tk.IntVar(value=2)
         self.edge_dilation_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 7, "Edge Dilation (px):", ttk.Spinbox,
+        self._row(stereo, 8, "Edge Dilation (px):", ttk.Spinbox,
                   dict(textvariable=self.edge_dilation_var, from_=0, to=30,
                        increment=1, width=6))
 
         self.reflect_pad_frac_var = tk.StringVar(value="0.0625")
         self.reflect_pad_frac_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 8, "Reflect Pad (0=aus):", ttk.Combobox,
+        self._row(stereo, 9, "Reflect Pad (0=aus):", ttk.Combobox,
                   dict(textvariable=self.reflect_pad_frac_var,
                        values=["0", "0.03125", "0.0625", "0.09375", "0.125",
                                "0.15625", "0.1875", "0.21875", "0.25"],
@@ -195,14 +203,14 @@ class Depth2StereoGUI(tk.Tk):
 
         self.max_width_var = tk.StringVar(value="")
         self.max_width_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 9, "Max Width (px):", ttk.Entry,
+        self._row(stereo, 10, "Max Width (px):", ttk.Entry,
                   dict(textvariable=self.max_width_var, width=8))
         ttk.Label(stereo, text="(leer = keine Begrenzung)", foreground="gray").grid(
-            row=9, column=2, sticky="w", padx=4)
+            row=10, column=2, sticky="w", padx=4)
 
-        # ── Hole-Filling (nur ML-Inpaint, links unter Stereo) ──
-        self.holes_frame = ttk.LabelFrame(left_col, text="Hole-Filling (ML-Inpaint)")
-        self.holes_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        # ── Hole-Filling (nur ML-Inpaint, rechts über Ausgabe-Format) ──
+        self.holes_frame = ttk.LabelFrame(right_col, text="Hole-Filling (ML-Inpaint)")
+        self.holes_frame.grid(row=0, column=0, sticky="ew")
         self.holes_frame.columnconfigure(1, weight=1)
 
         self.inner_dilation_var = tk.IntVar(value=0)
@@ -225,9 +233,9 @@ class Depth2StereoGUI(tk.Tk):
         ttk.Label(self.holes_frame, text="(leer = light_inpaint_v1)",
                   foreground="gray").grid(row=2, column=2, sticky="w", padx=4)
 
-        # ── Ausgabe-Format (rechts oben) ──
+        # ── Ausgabe-Format (rechts unter Hole-Filling) ──
         fmt_frame = ttk.LabelFrame(right_col, text="Ausgabe-Format")
-        fmt_frame.grid(row=0, column=0, sticky="ew")
+        fmt_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         fmt_frame.columnconfigure(1, weight=1)
 
         self.format_var = tk.StringVar(value="half-sbs")
@@ -245,15 +253,9 @@ class Depth2StereoGUI(tk.Tk):
                                            values=ANAGLYPH_CHOICES, state="readonly", width=22)
         self.anaglyph_combo.grid(row=1, column=1, sticky="w", **pad)
 
-        self.depth_near_var = tk.StringVar(value="white")
-        self.depth_near_var.trace_add("write", lambda *_: self._update_command())
-        self._row(fmt_frame, 2, "Tiefe: hell = nah:", ttk.Combobox,
-                  dict(textvariable=self.depth_near_var, values=DEPTH_NEAR_CHOICES,
-                       state="readonly", width=22))
-
         # ── Floating Window (rechts unter Ausgabe-Format) ──
         fw_frame = ttk.LabelFrame(right_col, text="Floating Window")
-        fw_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        fw_frame.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         fw_frame.columnconfigure(1, weight=1)
 
         self.floating_window_var = tk.BooleanVar(value=False)
