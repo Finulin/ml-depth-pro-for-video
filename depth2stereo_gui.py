@@ -154,32 +154,40 @@ class Depth2StereoGUI(tk.Tk):
         self._slider_row(stereo, 3, "Konvergenz (0–1):", self.convergence_var,
                          from_=0.0, to=1.0, resolution=0.05)
 
+        # Steht vor dem Konvergenz-Modus, weil die Normalisierung die Skala festlegt,
+        # in der der Konvergenzwert überhaupt erst eine Bedeutung hat.
+        self.norm_mode_var = tk.StringVar(value="global")
+        self.norm_mode_var.trace_add("write", lambda *_: self._update_command())
+        self._row(stereo, 4, "Tiefen-Normalisierung:", ttk.Combobox,
+                  dict(textvariable=self.norm_mode_var, values=NORM_MODE_CHOICES,
+                       state="readonly", width=22))
+
         # sod_v1: iw3s Salient-Object-Detection legt die Nullparallax-Ebene pro
         # Frame aufs Hauptmotiv; der Konvergenz-Slider steuert dann die Position
         # innerhalb des Motivs statt eine feste Tiefe.
         self.convergence_mode_var = tk.StringVar(value="constant")
         self.convergence_mode_var.trace_add(
             "write", lambda *_: (self._on_convergence_mode_change(), self._update_command()))
-        self._row(stereo, 4, "Konvergenz-Modus:", ttk.Combobox,
+        self._row(stereo, 5, "Konvergenz-Modus:", ttk.Combobox,
                   dict(textvariable=self.convergence_mode_var,
                        values=CONVERGENCE_MODE_CHOICES, state="readonly", width=22))
 
         self.convergence_ema_var = tk.DoubleVar(value=0.9)
         self.convergence_ema_var.trace_add("write", lambda *_: self._update_command())
         self.convergence_ema_spin = self._row(
-            stereo, 5, "Konvergenz-EMA:", ttk.Spinbox,
+            stereo, 6, "Konvergenz-EMA:", ttk.Spinbox,
             dict(textvariable=self.convergence_ema_var, from_=0.0, to=0.99,
                  increment=0.05, width=6))
 
         self.edge_dilation_var = tk.IntVar(value=2)
         self.edge_dilation_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 6, "Edge Dilation (px):", ttk.Spinbox,
+        self._row(stereo, 7, "Edge Dilation (px):", ttk.Spinbox,
                   dict(textvariable=self.edge_dilation_var, from_=0, to=30,
                        increment=1, width=6))
 
         self.reflect_pad_frac_var = tk.StringVar(value="0.0625")
         self.reflect_pad_frac_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 7, "Reflect Pad (0=aus):", ttk.Combobox,
+        self._row(stereo, 8, "Reflect Pad (0=aus):", ttk.Combobox,
                   dict(textvariable=self.reflect_pad_frac_var,
                        values=["0", "0.03125", "0.0625", "0.09375", "0.125",
                                "0.15625", "0.1875", "0.21875", "0.25"],
@@ -187,10 +195,10 @@ class Depth2StereoGUI(tk.Tk):
 
         self.max_width_var = tk.StringVar(value="")
         self.max_width_var.trace_add("write", lambda *_: self._update_command())
-        self._row(stereo, 8, "Max Width (px):", ttk.Entry,
+        self._row(stereo, 9, "Max Width (px):", ttk.Entry,
                   dict(textvariable=self.max_width_var, width=8))
         ttk.Label(stereo, text="(leer = keine Begrenzung)", foreground="gray").grid(
-            row=8, column=2, sticky="w", padx=4)
+            row=9, column=2, sticky="w", padx=4)
 
         # ── Hole-Filling (nur ML-Inpaint, links unter Stereo) ──
         self.holes_frame = ttk.LabelFrame(left_col, text="Hole-Filling (ML-Inpaint)")
@@ -241,12 +249,6 @@ class Depth2StereoGUI(tk.Tk):
         self.depth_near_var.trace_add("write", lambda *_: self._update_command())
         self._row(fmt_frame, 2, "Tiefe: hell = nah:", ttk.Combobox,
                   dict(textvariable=self.depth_near_var, values=DEPTH_NEAR_CHOICES,
-                       state="readonly", width=22))
-
-        self.norm_mode_var = tk.StringVar(value="global")
-        self.norm_mode_var.trace_add("write", lambda *_: self._update_command())
-        self._row(fmt_frame, 3, "Tiefen-Normalisierung:", ttk.Combobox,
-                  dict(textvariable=self.norm_mode_var, values=NORM_MODE_CHOICES,
                        state="readonly", width=22))
 
         # ── Floating Window (rechts unter Ausgabe-Format) ──
