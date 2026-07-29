@@ -131,7 +131,7 @@ class Depth2StereoGUI(tk.Tk):
         stereo.grid(row=0, column=0, sticky="ew")
         stereo.columnconfigure(1, weight=1)
 
-        self.inpainting_var = tk.StringVar(value="geometric")
+        self.inpainting_var = tk.StringVar(value="mlbw_inpaint")
         self.inpainting_var.trace_add("write", lambda *_: (self._on_inpainting_change(),
                                                             self._update_command()))
         self._row(stereo, 0, "Inpainting:", ttk.Combobox,
@@ -144,7 +144,7 @@ class Depth2StereoGUI(tk.Tk):
                   dict(textvariable=self.synthetic_var, values=SYNTHETIC_CHOICES,
                        state="readonly", width=22))
 
-        self.divergence_var = tk.DoubleVar(value=2.0)
+        self.divergence_var = tk.DoubleVar(value=1.5)
         self.divergence_var.trace_add("write", lambda *_: self._update_command())
         self._slider_row(stereo, 2, "Divergenz (%):", self.divergence_var,
                          from_=0.0, to=6.0, resolution=0.1)
@@ -165,7 +165,7 @@ class Depth2StereoGUI(tk.Tk):
         # sod_v1: iw3s Salient-Object-Detection legt die Nullparallax-Ebene pro
         # Frame aufs Hauptmotiv; der Konvergenz-Slider steuert dann die Position
         # innerhalb des Motivs statt eine feste Tiefe.
-        self.convergence_mode_var = tk.StringVar(value="constant")
+        self.convergence_mode_var = tk.StringVar(value="sod_v1")
         self.convergence_mode_var.trace_add(
             "write", lambda *_: (self._on_convergence_mode_change(), self._update_command()))
         self._row(stereo, 5, "Konvergenz-Modus:", ttk.Combobox,
