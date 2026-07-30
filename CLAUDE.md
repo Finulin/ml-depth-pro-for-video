@@ -99,6 +99,10 @@ The per-frame convergence is computed in `_preprocess()` before edge dilation an
 
 Adds black side bars to L/R or anaglyph stereo to fix window-violation discomfort; `--smoothing` controls bar-width temporal smoothing.
 
+Bar width comes from `compute_fw_edge_widths(depth, divergence, convergence, W)`, which measures the inter-ocular disparity `(depth - convergence) * divergence * 0.01 * W` in an edge band — the same quantity the warp produces, for every `--synthetic-view` setting.
+
+**This stage assumes a single fixed convergence plane.** Stage 2's `--floating-window` computes the bars from the *per-frame* plane and therefore also works with `--convergence-mode sod_v1`; this standalone tool cannot know that plane and would place bars against the wrong reference (measured on the example clip: 9–12 px bars where zero were needed). For sod_v1 clips use `depth2stereo --floating-window` instead — it is the better path anyway, since it applies the bars to the L/R eyes before the output format is built and needs no extra re-encode.
+
 ### GUIs
 
 `depth2stereo_gui.py` and `floating_window_gui.py` (repo root) are tkinter front-ends that build a command line and run the corresponding `.sh` script via `subprocess`, streaming output. `floating_window.py` also has its own GUI module at `src/depth_pro/cli/floating_window.py`. Console entry points (`pyproject.toml`): `depth-pro-run`, `depth2stereo`, `floating-window`.

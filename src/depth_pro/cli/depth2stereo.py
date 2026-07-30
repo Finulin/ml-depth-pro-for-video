@@ -960,7 +960,11 @@ def main():
                              "Randbalken, deren Breite pro Frame aus der Tiefenkarte abgeleitet "
                              "wird (verhindert Fensterverletzungen am Bildrand). Die Balken "
                              "werden auf die L/R-Augen gelegt, bevor das Ausgabeformat erzeugt "
-                             "wird — es entsteht keine separate Datei.")
+                             "wird — es entsteht keine separate Datei.\n"
+                             "Mit --convergence-mode sod_v1 ZWINGEND diesen Weg statt des "
+                             "nachgelagerten 'floating-window' nutzen: nur hier ist die "
+                             "frameweise Konvergenzebene bekannt, gegen die die Balken "
+                             "berechnet werden müssen.")
     parser.add_argument("--fw-smoothing", type=int, default=12,
                         help="Zeitliche Glättung der Floating-Window-Balken in Frames: Balken "
                              "erscheinen sofort, gleiten langsam aus (Standard: 12). Nur wirksam "

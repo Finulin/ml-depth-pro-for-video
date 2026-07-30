@@ -360,7 +360,13 @@ def main():
     parser.add_argument("--divergence", type=float, default=3.0,
                         help="Maximaler Parallaxbetrag in %% der Bildbreite (Standard: 3.0)")
     parser.add_argument("--convergence", type=float, default=0.5,
-                        help="Nullparallax-Ebene 0.0–1.0 (Standard: 0.5)")
+                        help="Nullparallax-Ebene 0.0–1.0 (Standard: 0.5). Fester Wert für "
+                             "den ganzen Clip.\n"
+                             "ACHTUNG bei Videos aus 'depth2stereo --convergence-mode sod_v1': "
+                             "dort liegt die Ebene pro Frame woanders, und dieses Werkzeug kann "
+                             "das nicht wissen — die Balken passten dann nicht zur tatsächlichen "
+                             "Parallaxe. Für solche Clips stattdessen 'depth2stereo "
+                             "--floating-window' verwenden, das die frameweise Ebene kennt.")
     parser.add_argument("--depth-near", choices=["white", "black"], default="white",
                         help="Welcher Tonwert bedeutet 'nah' in der Tiefenkarte (Standard: white)")
     parser.add_argument("--smoothing", type=int, default=12,

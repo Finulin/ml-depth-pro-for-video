@@ -35,13 +35,24 @@ OPTIONEN:
                           'amber-blue' : Gelb/Amber links, Blau rechts
                           'wimmer'     : Wimmer's Optimized
   --divergence N        Parallaxbetrag in % der Bildbreite (Standard: 3.0)
-  --convergence N       Nullparallax-Ebene 0.0–1.0 (Standard: 0.5)
+  --convergence N       Nullparallax-Ebene 0.0–1.0 (Standard: 0.5). Fester Wert
+                        für den ganzen Clip.
   --depth-near MODE     Welcher Tonwert bedeutet 'nah':
                           'white' : Weiß=nah (Standard, Ausgabe von video2depth.sh)
                           'black' : Schwarz=nah
   --smoothing N         Glättung in Frames: Balken erscheinen sofort,
                         gleiten langsam aus (Standard: 12)
   --fps N               FPS überschreiben (Standard: aus Quellvideo)
+
+HINWEIS ZU sod_v1:
+  Dieses Werkzeug rechnet mit einer FESTEN Konvergenzebene. Wurde das Stereovideo
+  mit 'depth2stereo --convergence-mode sod_v1' erzeugt, liegt die Ebene dort pro
+  Frame woanders — die hier gesetzten Balken passten dann nicht zur tatsächlichen
+  Parallaxe (im Testclip 9–12 px Balken, wo null nötig waren).
+  Für solche Clips stattdessen den eingebauten Weg nutzen:
+      ./depth2stereo.sh video.mp4 --convergence-mode sod_v1 --floating-window
+  Der kennt die frameweise Ebene und legt die Balken auf die L/R-Augen, bevor das
+  Ausgabeformat erzeugt wird — ohne zusätzlichen Rekodier-Durchgang.
 
 BEISPIELE:
   ./floating_window.sh video.mp4

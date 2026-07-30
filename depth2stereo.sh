@@ -116,6 +116,9 @@ OPTIONEN:
   --floating-window   Floating Window direkt in die Ausgabe einbrennen: schwarze Randbalken,
                       deren Breite pro Frame aus der Tiefenkarte abgeleitet wird (verhindert
                       Fensterverletzungen am Bildrand). Keine separate Datei.
+                      Mit --convergence-mode sod_v1 ZWINGEND diesen Weg nutzen statt des
+                      nachgelagerten ./floating_window.sh — nur hier ist die frameweise
+                      Konvergenzebene bekannt, gegen die die Balken zu berechnen sind.
   --fw-smoothing N    Zeitliche Glättung der FW-Balken in Frames: sofort rein, langsam raus
                       (Standard: 12). Nur wirksam mit --floating-window.
   --fps N           FPS überschreiben (Standard: aus Quellvideo)
