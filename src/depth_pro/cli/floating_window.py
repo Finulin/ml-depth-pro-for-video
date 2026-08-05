@@ -96,8 +96,8 @@ _DFW_MIN_PX   = 2    # Mindestbalkenbreite in Pixeln — unterhalb kein Balken (
 _DFW_MAX_FRAC = 0.07  # Maximale Balkenbreite: 7 % der Bildbreite
 
 
-def edge_widths_from_shift(shift_px: np.ndarray, W: int) -> Tuple[int, int]:
-    """Balkenbreite je Bildkante GETRENNT (links, rechts) aus einer Shift-Karte in Pixeln.
+def edge_violations_px(shift_px: np.ndarray, W: int) -> Tuple[float, float]:
+    """Randverletzung je Bildkante (links, rechts) in Pixeln — UNGEDECKELT.
 
     shift_px ist die Parallaxe relativ zur Nullparallax-Ebene:
       positiv → Pixel springt aus dem Schirm (window violation möglich)
@@ -110,13 +110,10 @@ def edge_widths_from_shift(shift_px: np.ndarray, W: int) -> Tuple[int, int]:
     Beide Kanten werden unabhängig bewertet: Liegt nur an einer Bildkante eine
     Verletzung vor, bleibt die andere Kante (und damit das andere Auge) balkenfrei.
 
-    Woher shift_px kommt, ist dieser Funktion egal — compute_fw_edge_widths()
-    synthetisiert es aus Divergenz/Konvergenz, fw_overlay.py misst es aus der
-    Pixel-Disparität echten Stereomaterials.
+    Der Rohwert ist getrennt abrufbar, damit die GUI-Vorschau zeigen kann, wenn
+    die Deckelung in edge_widths_from_shift() greift.
     """
     edge_band = max(16, W // 40)
-    left_strip  = shift_px[:, :edge_band].ravel()
-    right_strip = shift_px[:, -edge_band:].ravel()
 
     def edge_violation(strip):
         pos = strip[strip > 0]
@@ -124,6 +121,21 @@ def edge_widths_from_shift(shift_px: np.ndarray, W: int) -> Tuple[int, int]:
             return 0.0
         return float(np.percentile(pos, 95))
 
+    return (edge_violation(shift_px[:, :edge_band].ravel()),
+            edge_violation(shift_px[:, -edge_band:].ravel()))
+
+
+def edge_widths_from_shift(shift_px: np.ndarray, W: int) -> Tuple[int, int]:
+    """Balkenbreite je Bildkante GETRENNT (links, rechts) aus einer Shift-Karte in Pixeln.
+
+    Wie edge_violations_px(), zusätzlich auf [_DFW_MIN_PX, W * _DFW_MAX_FRAC]
+    gestutzt: darunter kein Balken (Mikroflimmern), darüber würde der Balken mehr
+    Bild kosten als die Verletzung wert ist.
+
+    Woher shift_px kommt, ist dieser Funktion egal — compute_fw_edge_widths()
+    synthetisiert es aus Divergenz/Konvergenz, fw_overlay.py misst es aus der
+    Pixel-Disparität echten Stereomaterials.
+    """
     max_px = int(W * _DFW_MAX_FRAC)
 
     def to_px(violation_px):
@@ -131,7 +143,8 @@ def edge_widths_from_shift(shift_px: np.ndarray, W: int) -> Tuple[int, int]:
             return 0
         return min(round(violation_px), max_px)
 
-    return to_px(edge_violation(left_strip)), to_px(edge_violation(right_strip))
+    left_raw, right_raw = edge_violations_px(shift_px, W)
+    return to_px(left_raw), to_px(right_raw)
 
 
 def compute_fw_edge_widths(depth: np.ndarray, divergence_pct: float,

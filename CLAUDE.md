@@ -38,6 +38,11 @@ depth2stereo -i <video.mp4> -d <depth.npz> -o <out_prefix> --format anaglyph
 # 4. Apply a floating-window (black side bars) to an L/R or anaglyph stereo video
 ./floating_window.sh ...     # or:  floating-window -i <video> ...
 
+# 5. REAL stereo footage: transparent overlay video containing only the bars
+#    (needs a depth map from the stereo-depth project incl. its _disp.json sidecar)
+fw-overlay -l <clip_L.mp4> --format lr --convergence-px 12
+python fw_overlay_gui.py     # same thing with a live preview for picking d0
+
 # Lint (ruff config in pyproject.toml: line-length 100, rules E/F/D/I)
 ruff check src
 # pytest is configured (testpaths=["tests"]) but no tests/ dir exists yet —
@@ -101,17 +106,47 @@ Adds black side bars to L/R or anaglyph stereo to fix window-violation discomfor
 
 Bar width comes from `compute_fw_edge_widths(depth, divergence, convergence, W)`, which measures the inter-ocular disparity `(depth - convergence) * divergence * 0.01 * W` in an edge band — the same quantity the warp produces, for every `--synthetic-view` setting.
 
+The band/percentile/cap part of that lives in `edge_violations_px()` (uncapped p95 per edge) and `edge_widths_from_shift()` (same, clamped to `[_DFW_MIN_PX, W * _DFW_MAX_FRAC]`). Both take a ready-made shift map, so the *source* of the parallax is pluggable: `compute_fw_edge_widths()` synthesizes it, `fw_overlay.py` measures it.
+
 **This stage assumes a single fixed convergence plane.** Stage 2's `--floating-window` computes the bars from the *per-frame* plane and therefore also works with `--convergence-mode sod_v1`; this standalone tool cannot know that plane and would place bars against the wrong reference (measured on the example clip: 9–12 px bars where zero were needed). For sod_v1 clips use `depth2stereo --floating-window` instead — it is the better path anyway, since it applies the bars to the L/R eyes before the output format is built and needs no extra re-encode.
+
+### Stage 3b — Floating-window overlay for *real* stereo (`src/depth_pro/cli/fw_overlay.py`)
+
+`fw-overlay` covers a different domain from everything above: footage that was **shot** in stereo, whose parallax is already in the image. Its depth maps come from the sibling project `/Volumes/ZIKE/Projekte/GitHub/stereo-depth` (RAFT-Stereo / IGEV), not from Depth Pro.
+
+Because the disparity there is a real measurement in pixels, the bar width is measured rather than modelled — there is no `--divergence`. `stereo-depth --norm-mode fixed` (its default) freezes the percentile scale and writes `<depth>_disp.json`; `DispScale` turns a depth frame back into pixel disparity via `disp_px = lo + value * (hi - lo)`, rescaled by `W / eye_width` when the geometries differ. Without that sidecar the tool refuses to run — guessing the scale is exactly the failure mode it exists to remove.
+
+Consequences that follow from measured units:
+
+- `--convergence-px` is the zero-parallax plane as a **disparity offset in pixels** (default 0 = footage already converged), matching the horizontal image translation you set in the NLE. Anything with `disp_px > d0` sits in front of the screen.
+- Output is a **ProRes 4444 `.mov` with alpha**: black bars, everything else fully transparent, as an overlay track. `--format lr | half-sbs | full-sbs | top-bottom` must match the stereo video you lay it over; `half-sbs` halves the bar widths, since the eyes are squeezed to W/2 there.
+- The render loop decodes **no RGB at all** — the bars are plain rectangles drawn into a zeroed BGRA buffer, and the L/R videos only supply geometry and fps.
+
+`FwWidthTracker` bundles scale, `--convergence-px` and the snap-in/fade-out smoothing so the GUI preview runs the identical computation as the render pass.
+
+Three tools, three domains — do not mix them up:
+
+| Tool | Stereo | Convergence plane | Bars |
+|---|---|---|---|
+| `depth2stereo --floating-window` | synthetic | per frame (`sod_v1`) or fixed | burnt into the eyes |
+| `floating-window` | synthetic | fixed, normalized 0–1 | burnt into the eyes |
+| `fw-overlay` | **real** | fixed, **in pixels** | separate transparent track |
 
 ### Shared video I/O (`src/depth_pro/cli/videoio.py`)
 
 Stages 2 and 3 read RGB and depth **frame by frame**, never as a whole clip — a 7000-frame 1920×820 sequence would be >40 GB as float32 depth plus ~33 GB of RGB, which got the process OOM-killed (exit code 137). `rgb_frame_stream()` and `DepthSource.frames()` are generators over the ffmpeg pipe; `DepthSource` also streams `.npz` (including `savez_compressed`) member-wise via `zipfile`, so peak RSS stays under 1 GB regardless of clip length. `DepthSource.frames()` may be called repeatedly for a fresh pass — `depth2stereo --norm-mode global` uses one to sample percentiles (200 frames × 20 000 px) before the real run.
 
-This module is a leaf on purpose: `depth2stereo.py` imports `compute_fw_edge_widths` from `floating_window.py`, so shared readers must not live in either of them.
+This module is a leaf on purpose: `depth2stereo.py` and `fw_overlay.py` import from `floating_window.py`, so shared readers must not live in either of them.
+
+`rgb_frame_stream()` and `DepthSource.frames()` also take `start_frame`/`count` for single-frame access (`ffmpeg -ss` before `-i`, i.e. fast but not frame-exact in every container). That path exists for the `fw_overlay_gui.py` preview only — the render loops always stream from the beginning.
 
 ### GUIs
 
-`depth2stereo_gui.py` and `floating_window_gui.py` (repo root) are tkinter front-ends that build a command line and run the corresponding `.sh` script via `subprocess`, streaming output. `floating_window.py` also has its own GUI module at `src/depth_pro/cli/floating_window.py`. Console entry points (`pyproject.toml`): `depth-pro-run`, `depth2stereo`, `floating-window`.
+`depth2stereo_gui.py`, `floating_window_gui.py` and `fw_overlay_gui.py` (repo root) are tkinter front-ends that build a command line and run it via `subprocess`, streaming output. `depth2stereo_gui.py` goes through the `.sh` script; the other two call the console entry point directly (`_find_binary()`).
+
+`fw_overlay_gui.py` additionally *computes*: it imports `DispScale` / `FwWidthTracker` from `src/` for a live preview (frame slider, debounced, worker thread, `ffmpeg -ss` seek). The smoother is primed with `3 × smoothing` depth frames before the target frame, otherwise the preview would show the unsmoothed jump. That import block is guarded — outside the conda env the GUI still builds and runs commands, only the preview reports itself unavailable.
+
+Console entry points (`pyproject.toml`): `depth-pro-run`, `depth2stereo`, `floating-window`, `fw-overlay`.
 
 ## Temporal Filter Modes (`depth-pro-run --filter-mode`)
 

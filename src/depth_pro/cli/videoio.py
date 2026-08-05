@@ -60,10 +60,46 @@ def probe_frame_count(path: str) -> int:
     return int(value) if value.isdigit() else 0
 
 
-def rgb_frame_stream(path: str, w: int, h: int):
-    """BGR-Frames (H, W, 3) uint8 sequenziell aus dem Video streamen."""
-    cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo",
-           "-pix_fmt", "bgr24", "pipe:1"]
+def probe_fps(path: str) -> float:
+    """Bildrate eines Videos als float (0.0, wenn nicht ermittelbar)."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True
+    )
+    value = result.stdout.strip().rstrip(",")
+    if "/" in value:
+        num, den = value.split("/")
+        return float(num) / float(den) if float(den) else 0.0
+    try:
+        return float(value)
+    except ValueError:
+        return 0.0
+
+
+def _seek_args(start_frame: int, fps: float):
+    """ffmpeg-Eingabeoptionen zum Vorspulen auf ein Frame (leer bei start_frame 0).
+
+    '-ss' VOR '-i' springt schnell und dekodiert ab dem Keyframe vorwärts. Für
+    lange Clips ist das der einzige brauchbare Weg; framegenau ist es nicht in
+    jedem Container, für eine Vorschau reicht es.
+    """
+    if start_frame <= 0 or fps <= 0:
+        return []
+    return ["-ss", f"{start_frame / fps:.6f}"]
+
+
+def rgb_frame_stream(path: str, w: int, h: int, start_frame: int = 0,
+                     count: int = None, fps: float = 0.0):
+    """BGR-Frames (H, W, 3) uint8 sequenziell aus dem Video streamen.
+
+    start_frame/fps spulen vor (siehe _seek_args), count begrenzt die Anzahl —
+    beides nur für Einzelbild-Zugriffe wie die GUI-Vorschau gedacht.
+    """
+    cmd = ["ffmpeg", "-v", "error", *_seek_args(start_frame, fps), "-i", str(path)]
+    if count is not None:
+        cmd += ["-frames:v", str(count)]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     nbytes = w * h * 3
     try:
@@ -96,8 +132,10 @@ class DepthSource:
     """
 
     def __init__(self, path: Path):
+        """Quelle öffnen und Geometrie/Framezahl ermitteln (NPZ-Header bzw. ffprobe)."""
         self.path = Path(path)
         self.is_npz = self.path.suffix == ".npz"
+        self._fps = None
         if self.is_npz:
             with zipfile.ZipFile(str(self.path)) as zf:
                 names = zf.namelist()
@@ -115,28 +153,45 @@ class DepthSource:
             self.width, self.height = probe_dimensions(str(self.path))
             self.n_frames = probe_frame_count(str(self.path))
 
-    def frames(self):
-        """Neuer sequenzieller Durchlauf; liefert (H, W) float32 in Nah=0/Fern=1-Konvention."""
-        if self.is_npz:
-            yield from self._npz_frames()
-        else:
-            yield from self._video_frames()
+    @property
+    def fps(self) -> float:
+        """Bildrate der Tiefenquelle (0.0 bei NPZ — dort gibt es keine)."""
+        if self._fps is None:
+            self._fps = 0.0 if self.is_npz else probe_fps(str(self.path))
+        return self._fps
 
-    def _npz_frames(self):
+    def frames(self, start: int = 0, count: int = None):
+        """Neuer sequenzieller Durchlauf; liefert (H, W) float32 in Nah=0/Fern=1-Konvention.
+
+        start/count schneiden einen Ausschnitt heraus — für Einzelbild-Zugriffe
+        wie die GUI-Vorschau. Beim Video wird per '-ss' gesprungen (siehe
+        videoio._seek_args), beim NPZ werden die Frames davor überlesen.
+        """
+        if self.is_npz:
+            yield from self._npz_frames(start, count)
+        else:
+            yield from self._video_frames(start, count)
+
+    def _npz_frames(self, start=0, count=None):
         nbytes = self.height * self.width * self._dtype.itemsize
+        limit = self.n_frames if count is None else min(self.n_frames, start + count)
         with zipfile.ZipFile(str(self.path)) as zf:
             with zf.open(self._member) as fh:
                 _read_npy_header(fh)
-                for _ in range(self.n_frames):
+                for idx in range(limit):
                     buf = read_exact(fh, nbytes)
                     if len(buf) < nbytes:
                         break
+                    if idx < start:
+                        continue
                     yield np.frombuffer(buf, dtype=self._dtype).reshape(
                         self.height, self.width).astype(np.float32)
 
-    def _video_frames(self):
-        cmd = ["ffmpeg", "-v", "error", "-i", str(self.path),
-               "-f", "rawvideo", "-pix_fmt", "gray16be", "pipe:1"]
+    def _video_frames(self, start=0, count=None):
+        cmd = ["ffmpeg", "-v", "error", *_seek_args(start, self.fps), "-i", str(self.path)]
+        if count is not None:
+            cmd += ["-frames:v", str(count)]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "gray16be", "pipe:1"]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
         nbytes = self.height * self.width * 2
         try:

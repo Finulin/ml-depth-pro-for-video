@@ -23,6 +23,8 @@ import numpy as np
 from tqdm import tqdm
 
 from depth_pro.cli.floating_window import (
+    _DFW_MAX_FRAC,
+    edge_violations_px,
     edge_widths_from_shift,
     find_depth_file,
     find_lr_files,
@@ -122,7 +124,10 @@ class FwWidthTracker:
         self.smoothing = max(1, smoothing)
         self.smooth_l = 0.0
         self.smooth_r = 0.0
+        #: Gedeckelte Rohbreite des letzten Frames, vor der Glättung.
         self.last_raw = (0, 0)
+        #: Ungedeckelte Randverletzung des letzten Frames — für die Vorschau.
+        self.last_violation = (0.0, 0.0)
 
     def _smooth(self, raw, prev):
         return raw if raw >= prev else max(raw, prev - prev / self.smoothing)
@@ -131,11 +136,18 @@ class FwWidthTracker:
         """Nächstes Tiefenframe verrechnen → geglättete (links, rechts) in Pixeln."""
         disp_px = self.scale.to_disp_px(depth_frame, W, H)
         # Alles vor der Leinwandebene: disp > d0 → positiver Überschuss.
-        raw_l, raw_r = edge_widths_from_shift(disp_px - self.convergence_px, W)
+        shift_px = disp_px - self.convergence_px
+        self.last_violation = edge_violations_px(shift_px, W)
+        raw_l, raw_r = edge_widths_from_shift(shift_px, W)
         self.last_raw = (raw_l, raw_r)
         self.smooth_l = self._smooth(raw_l, self.smooth_l)
         self.smooth_r = self._smooth(raw_r, self.smooth_r)
         return round(self.smooth_l), round(self.smooth_r)
+
+    @staticmethod
+    def max_bar_px(W: int) -> int:
+        """Obergrenze der Balkenbreite in Pixeln (Deckelung aus floating_window.py)."""
+        return int(W * _DFW_MAX_FRAC)
 
 
 # ---------------------------------------------------------------------------
