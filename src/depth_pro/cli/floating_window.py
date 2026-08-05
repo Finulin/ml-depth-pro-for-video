@@ -96,14 +96,12 @@ _DFW_MIN_PX   = 2    # Mindestbalkenbreite in Pixeln — unterhalb kein Balken (
 _DFW_MAX_FRAC = 0.07  # Maximale Balkenbreite: 7 % der Bildbreite
 
 
-def compute_fw_edge_widths(depth: np.ndarray, divergence_pct: float,
-                           convergence: float, W: int) -> Tuple[int, int]:
-    """Berechnet die FW-Balkenbreite pro Bildkante GETRENNT (links, rechts) in Pixeln.
+def edge_widths_from_shift(shift_px: np.ndarray, W: int) -> Tuple[int, int]:
+    """Balkenbreite je Bildkante GETRENNT (links, rechts) aus einer Shift-Karte in Pixeln.
 
-    Formel:
-      shift_px = (depth - convergence) * max_shift_px
-        positiv → Pixel springt aus dem Schirm (window violation möglich)
-        negativ → Pixel liegt hinter dem Schirm (kein Problem)
+    shift_px ist die Parallaxe relativ zur Nullparallax-Ebene:
+      positiv → Pixel springt aus dem Schirm (window violation möglich)
+      negativ → Pixel liegt hinter dem Schirm (kein Problem)
 
     Randband (max(16, W/40)): 95. Perzentil der positiven Shifts
     → robust gegen Einzelausreißer im Tiefenbild, reagiert aber auf
@@ -111,10 +109,11 @@ def compute_fw_edge_widths(depth: np.ndarray, divergence_pct: float,
 
     Beide Kanten werden unabhängig bewertet: Liegt nur an einer Bildkante eine
     Verletzung vor, bleibt die andere Kante (und damit das andere Auge) balkenfrei.
-    """
-    max_shift_px = divergence_pct * 0.01 * W
-    shift_px = (depth - convergence) * max_shift_px   # [H, W] in Pixeln
 
+    Woher shift_px kommt, ist dieser Funktion egal — compute_fw_edge_widths()
+    synthetisiert es aus Divergenz/Konvergenz, fw_overlay.py misst es aus der
+    Pixel-Disparität echten Stereomaterials.
+    """
     edge_band = max(16, W // 40)
     left_strip  = shift_px[:, :edge_band].ravel()
     right_strip = shift_px[:, -edge_band:].ravel()
@@ -133,6 +132,22 @@ def compute_fw_edge_widths(depth: np.ndarray, divergence_pct: float,
         return min(round(violation_px), max_px)
 
     return to_px(edge_violation(left_strip)), to_px(edge_violation(right_strip))
+
+
+def compute_fw_edge_widths(depth: np.ndarray, divergence_pct: float,
+                           convergence: float, W: int) -> Tuple[int, int]:
+    """FW-Balkenbreite je Kante für SYNTHETISCHES Stereo (depth2stereo, floating-window).
+
+    Die Parallaxe existiert hier noch nicht — sie wird aus der normalisierten
+    Tiefe und der gewünschten Divergenz erzeugt:
+
+      shift_px = (depth - convergence) * divergence_pct * 0.01 * W
+
+    Für echtes Stereomaterial, dessen Parallaxe schon im Bild steckt, siehe
+    fw_overlay.py: dort wird shift_px gemessen statt modelliert.
+    """
+    max_shift_px = divergence_pct * 0.01 * W
+    return edge_widths_from_shift((depth - convergence) * max_shift_px, W)
 
 
 def compute_fw_width(depth: np.ndarray, divergence_pct: float,
