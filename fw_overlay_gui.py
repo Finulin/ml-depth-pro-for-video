@@ -19,6 +19,7 @@ from tkinter import filedialog, ttk
 
 FORMAT_CHOICES = ["lr", "half-sbs", "full-sbs", "top-bottom"]
 PREVIEW_MAX_W = 640          # Anzeigebreite der Vorschau in Pixeln
+PREVIEW_MAX_H = 400          # Anzeigehöhe — begrenzt auch Hochformat-Clips
 PREVIEW_DEBOUNCE_MS = 150    # Ruhezeit, bevor ein Slider-Wert eine Vorschau auslöst
 
 # Die Vorschau rechnet selbst und braucht dafür das Paket samt cv2 und PIL.
@@ -158,9 +159,11 @@ class PreviewWorker:
         elif self.eye == "R" and fw_r > 0:
             image[:, W - fw_r:] = 0
 
-        if W > PREVIEW_MAX_W:
-            scale = PREVIEW_MAX_W / W
-            image = cv2.resize(image, (PREVIEW_MAX_W, max(1, int(round(H * scale)))),
+        # In den Anzeigerahmen einpassen — auch die Höhe, sonst sprengt ein
+        # Hochformat-Clip das Fenster.
+        fit = min(PREVIEW_MAX_W / W, PREVIEW_MAX_H / H, 1.0)
+        if fit < 1.0:
+            image = cv2.resize(image, (max(1, round(W * fit)), max(1, round(H * fit))),
                                interpolation=cv2.INTER_AREA)
 
         return image, self._status(tracker, fw_l, fw_r, W)
@@ -183,7 +186,9 @@ class FwOverlayGUI(tk.Tk):
         """Fenster aufbauen und in den leeren Ausgangszustand versetzen."""
         super().__init__()
         self.title("Floating Window — transparentes Overlay")
-        self.resizable(False, True)
+        # In beide Richtungen veränderbar: eine feste Breite hätte keinen Ausweg,
+        # falls das Layout auf einem anderen Schirm doch zu breit gerät.
+        self.resizable(True, True)
         self._clip = None
         self._preview_job = None
         self._preview_seq = 0
@@ -196,10 +201,17 @@ class FwOverlayGUI(tk.Tk):
 
     def _build_ui(self):
         pad = {"padx": 8, "pady": 4}
+        # Zwei Spalten: Bedienung links, Vorschau rechts. Einspaltig wäre das
+        # Fenster mit einer 640-px-Vorschau über 1100 px hoch und passte auf
+        # 1080er Schirme nicht mehr.
+        left_col = ttk.Frame(self)
+        left_col.grid(row=0, column=0, sticky="nsew")
+        left_col.columnconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
 
         # ── Eingabe ──
-        input_frame = ttk.LabelFrame(self, text="Eingabe")
+        input_frame = ttk.LabelFrame(left_col, text="Eingabe")
         input_frame.grid(row=0, column=0, sticky="ew", **pad)
         input_frame.columnconfigure(1, weight=1)
 
@@ -216,7 +228,7 @@ class FwOverlayGUI(tk.Tk):
         self.scale_label = self._status_row(input_frame, 3, "Disparitäts-Skala:")
 
         # ── Floating Window ──
-        fw_frame = ttk.LabelFrame(self, text="Floating Window")
+        fw_frame = ttk.LabelFrame(left_col, text="Floating Window")
         fw_frame.grid(row=1, column=0, sticky="ew", **pad)
         fw_frame.columnconfigure(1, weight=1)
 
@@ -246,7 +258,7 @@ class FwOverlayGUI(tk.Tk):
                   foreground="gray").grid(row=2, column=2, sticky="w", padx=4)
 
         # ── Ausgabe ──
-        out_frame = ttk.LabelFrame(self, text="Ausgabe")
+        out_frame = ttk.LabelFrame(left_col, text="Ausgabe")
         out_frame.grid(row=2, column=0, sticky="ew", **pad)
         out_frame.columnconfigure(1, weight=1)
 
@@ -264,14 +276,20 @@ class FwOverlayGUI(tk.Tk):
         ttk.Entry(out_frame, textvariable=self.output_var, width=52).grid(
             row=1, column=1, columnspan=2, sticky="ew", **pad)
 
-        # ── Vorschau ──
+        # ── Vorschau (rechte Spalte) ──
         prev_frame = ttk.LabelFrame(self, text="Vorschau")
-        prev_frame.grid(row=3, column=0, sticky="ew", **pad)
+        prev_frame.grid(row=0, column=1, sticky="new", **pad)
         prev_frame.columnconfigure(0, weight=1)
 
-        self.preview_canvas = tk.Label(prev_frame, background="#202020",
-                                       width=PREVIEW_MAX_W, height=200)
+        # tk.Canvas statt tk.Label: bei einem Label ohne Bild zählen width/height
+        # in ZEICHEN und ZEILEN, ein Platzhalter mit width=640 forderte darum
+        # gut 5700 px an und sprengte das Fenster. Beim Canvas sind es Pixel.
+        self.preview_canvas = tk.Canvas(prev_frame, background="#202020",
+                                        width=PREVIEW_MAX_W, height=PREVIEW_MAX_H,
+                                        highlightthickness=0)
         self.preview_canvas.grid(row=0, column=0, columnspan=3, padx=6, pady=4)
+        self._preview_item = self.preview_canvas.create_image(
+            PREVIEW_MAX_W // 2, PREVIEW_MAX_H // 2, anchor="center")
 
         self.frame_var = tk.IntVar(value=0)
         self.frame_var.trace_add("write", lambda *_: self._schedule_preview())
@@ -293,16 +311,16 @@ class FwOverlayGUI(tk.Tk):
         self.preview_status.grid(row=2, column=0, columnspan=3, sticky="w", padx=6, pady=(0, 6))
 
         # ── Befehl ──
-        cmd_frame = ttk.LabelFrame(self, text="Befehl")
-        cmd_frame.grid(row=4, column=0, sticky="ew", **pad)
+        cmd_frame = ttk.LabelFrame(left_col, text="Befehl")
+        cmd_frame.grid(row=3, column=0, sticky="ew", **pad)
         cmd_frame.columnconfigure(0, weight=1)
         self.cmd_text = tk.Text(cmd_frame, height=3, wrap="word", state="disabled",
                                 font=("Menlo", 11), background="#f0f0f0")
         self.cmd_text.grid(row=0, column=0, sticky="ew", padx=6, pady=4)
 
         # ── Fortschritt + Start ──
-        prog_frame = ttk.LabelFrame(self, text="Fortschritt")
-        prog_frame.grid(row=5, column=0, sticky="ew", **pad)
+        prog_frame = ttk.LabelFrame(left_col, text="Fortschritt")
+        prog_frame.grid(row=4, column=0, sticky="ew", **pad)
         prog_frame.columnconfigure(0, weight=1)
         self.progress_var = tk.DoubleVar(value=0.0)
         ttk.Progressbar(prog_frame, mode="determinate", maximum=100.0,
@@ -312,18 +330,18 @@ class FwOverlayGUI(tk.Tk):
         ttk.Label(prog_frame, textvariable=self.progress_text_var).grid(
             row=1, column=0, sticky="w", padx=8, pady=(0, 6))
 
-        btn_frame = ttk.Frame(self)
-        btn_frame.grid(row=6, column=0, sticky="e", **pad)
+        btn_frame = ttk.Frame(left_col)
+        btn_frame.grid(row=5, column=0, sticky="e", **pad)
         self.run_button = ttk.Button(btn_frame, text="▶  Ausführen", command=self._run)
         self.run_button.pack(side="right", padx=4)
 
         # ── Log ──
-        log_frame = ttk.LabelFrame(self, text="Log")
-        log_frame.grid(row=7, column=0, sticky="nsew", **pad)
+        log_frame = ttk.LabelFrame(left_col, text="Log")
+        log_frame.grid(row=6, column=0, sticky="nsew", **pad)
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
-        self.rowconfigure(7, weight=1)
-        self.log_text = tk.Text(log_frame, height=10, wrap="word",
+        left_col.rowconfigure(6, weight=1)
+        self.log_text = tk.Text(log_frame, height=8, wrap="word", width=60,
                                 font=("Menlo", 11), state="disabled")
         scrollbar = ttk.Scrollbar(log_frame, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scrollbar.set)
@@ -441,8 +459,11 @@ class FwOverlayGUI(tk.Tk):
             return
         photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)))
         self._preview_photo = photo         # Referenz halten, sonst wird sie eingesammelt
-        self.preview_canvas.configure(image=photo, width=photo.width(),
-                                      height=photo.height())
+        # Der Canvas behält seine feste Größe (PREVIEW_MAX_W × PREVIEW_MAX_H), damit
+        # das Fensterlayout beim Bildwechsel nicht springt; das Bild sitzt mittig.
+        self.preview_canvas.itemconfigure(self._preview_item, image=photo)
+        self.preview_canvas.coords(self._preview_item,
+                                   PREVIEW_MAX_W // 2, PREVIEW_MAX_H // 2)
 
     # ── Befehl ───────────────────────────────────────────────────────────────
 
