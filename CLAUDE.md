@@ -144,7 +144,11 @@ This module is a leaf on purpose: `depth2stereo.py` and `fw_overlay.py` import f
 
 `depth2stereo_gui.py`, `floating_window_gui.py` and `fw_overlay_gui.py` (repo root) are tkinter front-ends that build a command line and run it via `subprocess`, streaming output. `depth2stereo_gui.py` goes through the `.sh` script; the other two call the console entry point directly (`_find_binary()`).
 
-`fw_overlay_gui.py` additionally *computes*: it imports `DispScale` / `FwWidthTracker` from `src/` for a live preview (frame slider, debounced, worker thread, `ffmpeg -ss` seek). The smoother is primed with `3 × smoothing` depth frames before the target frame, otherwise the preview would show the unsmoothed jump. That import block is guarded — outside the conda env the GUI still builds and runs commands, only the preview reports itself unavailable.
+`fw_overlay_gui.py` additionally *computes*: it imports `DispScale` / `FwWidthTracker` from `src/` for a live preview (frame slider, debounced, worker thread, `ffmpeg -ss` seek). The smoother is primed with `3 × smoothing` depth frames before the target frame, otherwise the preview would show the unsmoothed jump.
+
+That import block is guarded, and on failure `_reexec_in_env()` re-runs the script under the interpreter sitting next to the located `fw-overlay` binary (`os.execv`, guarded against loops by the `FW_OVERLAY_GUI_REEXEC` env var). Plain `python fw_overlay_gui.py` otherwise picks up the Anaconda *base* env, which has no cv2, and the preview would silently disable itself even though everything is installed. If no env interpreter can be found, the GUI still builds and runs commands and the preview label names the interpreter plus the command to use instead.
+
+A layout trap worth remembering: in Tk, `width`/`height` on a `Label` without an image count in **characters and lines**, not pixels. The preview placeholder must therefore be a `Canvas` (whose options are pixels) — as a Label it requested ~5766 × 3206 px and squeezed the window into an unusable sliver.
 
 Console entry points (`pyproject.toml`): `depth-pro-run`, `depth2stereo`, `floating-window`, `fw-overlay`.
 

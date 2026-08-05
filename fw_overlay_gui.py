@@ -8,6 +8,7 @@ Disparität angezeigt — damit lässt sich d0 einstellen, ohne den Clip jedes M
 komplett durchzurendern.
 """
 
+import os
 import shutil
 import subprocess
 import sys
@@ -61,6 +62,43 @@ def _find_binary() -> str:
 
 
 BINARY = _find_binary()
+
+#: Verhindert eine Neustart-Schleife, falls auch der Env-Interpreter nichts findet.
+_REEXEC_FLAG = "FW_OVERLAY_GUI_REEXEC"
+
+
+def _env_python():
+    """Interpreter der Env, in der das fw-overlay-Binary liegt (oder None)."""
+    binary = Path(BINARY)
+    if not binary.is_absolute():
+        return None
+    for name in ("python3", "python"):
+        candidate = binary.parent / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _reexec_in_env():
+    """Fehlen die Vorschau-Module, unter dem Env-Interpreter neu starten.
+
+    'python fw_overlay_gui.py' erwischt sonst leicht die Anaconda-Basis-Env,
+    in der cv2/PIL nicht liegen — die Vorschau meldete sich dann ab, obwohl
+    alles installiert ist. Der Interpreter neben dem gefundenen fw-overlay-
+    Binary ist per Definition der passende; dieselbe Suche wie _find_binary().
+    """
+    if PREVIEW_IMPORT_ERROR is None or os.environ.get(_REEXEC_FLAG):
+        return
+    python = _env_python()
+    if python is None or python.resolve() == Path(sys.executable).resolve():
+        return
+    # flush: in eine Pipe (IDE, Logdatei) wird stdout sonst blockweise gepuffert
+    # und execv wirft den Puffer weg — die Meldung ginge genau dann verloren,
+    # wenn man sie am ehesten braucht.
+    print(f"⚠️  {PREVIEW_IMPORT_ERROR} in {sys.executable}", flush=True)
+    print(f"↻  Starte neu mit {python}", flush=True)
+    os.environ[_REEXEC_FLAG] = "1"
+    os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 def _format_eta(seconds):
@@ -349,8 +387,12 @@ class FwOverlayGUI(tk.Tk):
         scrollbar.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
 
         if PREVIEW_IMPORT_ERROR is not None:
+            env_python = _env_python() or "<conda-env>/bin/python"
             self.preview_status.configure(
-                text=f"Vorschau nicht verfügbar: {PREVIEW_IMPORT_ERROR}", foreground="red")
+                text=f"Vorschau nicht verfügbar ({PREVIEW_IMPORT_ERROR}) — "
+                     f"GUI läuft unter {sys.executable}. "
+                     f"Stattdessen starten mit: {env_python} {Path(__file__).name}",
+                foreground="red")
 
     def _status_row(self, parent, row, label):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
@@ -590,4 +632,5 @@ class FwOverlayGUI(tk.Tk):
 
 
 if __name__ == "__main__":
+    _reexec_in_env()          # kehrt nicht zurück, wenn ein Neustart nötig ist
     FwOverlayGUI().mainloop()
