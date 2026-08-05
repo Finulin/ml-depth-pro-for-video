@@ -15,33 +15,17 @@ import cv2
 import numpy as np
 from tqdm import tqdm
 
+from depth_pro.cli.videoio import (
+    DepthSource,
+    probe_dimensions,
+    probe_frame_count,
+    rgb_frame_stream,
+)
+
 
 # ---------------------------------------------------------------------------
-# I/O helpers (analog zu depth2stereo.py)
+# I/O helpers (Streaming-Reader siehe videoio.py)
 # ---------------------------------------------------------------------------
-
-def load_depth_source(path: Path) -> np.ndarray:
-    p = str(path)
-    if path.suffix == ".npz":
-        data = np.load(p)
-        arr = data[list(data.keys())[0]].astype(np.float32)
-        return arr  # (N, H, W)
-
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", p],
-        capture_output=True, text=True, check=True
-    )
-    w, h = map(int, probe.stdout.strip().split(","))
-    cmd = ["ffmpeg", "-v", "error", "-i", p, "-f", "rawvideo", "-pix_fmt", "gray16be", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    raw = proc.stdout.read()
-    proc.wait()
-    frames = np.frombuffer(raw, dtype=">u2").reshape(-1, h, w).astype(np.float32)
-    # depth maps were stored as (1 - depth_norm) * 65535 — invert back
-    frames = 1.0 - frames / 65535.0
-    return frames
-
 
 def get_fps(video_path: str, override: str = None) -> str:
     if override:
@@ -52,26 +36,6 @@ def get_fps(video_path: str, override: str = None) -> str:
         capture_output=True, text=True, check=True
     )
     return result.stdout.strip()
-
-
-def probe_dimensions(video_path: str) -> tuple[int, int]:
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", video_path],
-        capture_output=True, text=True, check=True
-    )
-    w, h = map(int, result.stdout.strip().split(","))
-    return w, h
-
-
-def decode_video_frames(video_path: str, w: int, h: int) -> np.ndarray:
-    cmd = ["ffmpeg", "-v", "error", "-i", video_path,
-           "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    raw = proc.stdout.read()
-    proc.wait()
-    n = len(raw) // (w * h * 3)
-    return np.frombuffer(raw, dtype=np.uint8).reshape(n, h, w, 3)
 
 
 def open_ffmpeg_writer(path: str, fps: str, w: int, h: int):
@@ -252,23 +216,16 @@ def run(args):
     fps = get_fps(str(left_path), args.fps)
     print(f"📐 Auflösung: {W}×{H} @ {fps} fps")
 
-    print("🎬 Dekodiere L/R-Videos...")
-    left_frames = decode_video_frames(str(left_path), W, H)
-    right_frames = decode_video_frames(str(right_path), W, H)
-    n_frames = min(len(left_frames), len(right_frames))
-    print(f"   -> {n_frames} gemeinsame Frames")
+    n_left = probe_frame_count(str(left_path))
+    n_right = probe_frame_count(str(right_path))
+    n_frames = min(n_left, n_right) if n_left and n_right else max(n_left, n_right)
+    print(f"🎬 {n_frames} gemeinsame Frames (L/R und Tiefe werden gestreamt)")
 
-    depths = None
+    depth_source = None
     if has_depth:
-        print("📂 Lade Tiefendaten...")
-        depths = load_depth_source(depth_path)
-        # load_depth_source gibt: weiße Pixel→0.0, schwarze→1.0 (interne Invertierung beim Laden)
-        # video2depth.sh: weiß=nah → nach Laden nah=0.0 → für FW-Rechnung auf nah=1.0 bringen
-        # depth_near='white' (Standard/video2depth.sh): Invertierung nötig
-        # depth_near='black': schwarz=nah → nach Laden nah=1.0 → keine Invertierung nötig
-        if args.depth_near == "white":
-            depths = 1.0 - depths
-        print(f"   -> {depths.shape[0]} Depth-Frames")
+        print("📂 Öffne Tiefendaten...")
+        depth_source = DepthSource(depth_path)
+        print(f"   -> {depth_source.n_frames} Depth-Frames")
 
     # Writer öffnen
     if fmt == "lr":
@@ -291,39 +248,59 @@ def run(args):
         return raw if raw >= prev else max(raw, prev - prev / smoothing)
 
     print("🔄 Verarbeite Frames...")
-    for i in tqdm(range(n_frames)):
-        left = left_frames[i].copy()
-        right = right_frames[i].copy()
+    # Alle drei Quellen laufen im Gleichschritt; zip() endet mit dem kürzeren L/R-Strom,
+    # die Tiefe wird separat nachgezogen (sie darf kürzer sein → dann keine Balken mehr).
+    left_stream = rgb_frame_stream(str(left_path), W, H)
+    right_stream = rgb_frame_stream(str(right_path), W, H)
+    depth_stream = depth_source.frames() if depth_source is not None else None
+    try:
+        for left_in, right_in in tqdm(zip(left_stream, right_stream), total=n_frames):
+            left = left_in.copy()
+            right = right_in.copy()
 
-        # FW-Breite je Kante getrennt berechnen (in Pixeln, 0 = kein Balken):
-        # nur das Auge mit Randverletzung bekommt einen Balken.
-        if depths is not None and i < len(depths):
-            depth = depths[i]
-            if depth.shape != (H, W):
-                depth = cv2.resize(depth, (W, H), interpolation=cv2.INTER_LINEAR)
-            fw_raw_l, fw_raw_r = compute_fw_edge_widths(
-                depth, args.divergence, args.convergence, W)
-        else:
-            fw_raw_l = fw_raw_r = 0.0
+            depth = next(depth_stream, None) if depth_stream is not None else None
 
-        fw_smooth_l = _smooth(fw_raw_l, fw_smooth_l)
-        fw_smooth_r = _smooth(fw_raw_r, fw_smooth_r)
+            # FW-Breite je Kante getrennt berechnen (in Pixeln, 0 = kein Balken):
+            # nur das Auge mit Randverletzung bekommt einen Balken.
+            if depth is not None:
+                # DepthSource liefert: weiße Pixel→0.0, schwarze→1.0 (Invertierung beim Lesen)
+                # video2depth.sh: weiß=nah → gelesen nah=0.0 → für FW-Rechnung auf nah=1.0 bringen
+                # depth_near='white' (Standard/video2depth.sh): Invertierung nötig
+                # depth_near='black': schwarz=nah → gelesen nah=1.0 → keine Invertierung nötig
+                if args.depth_near == "white":
+                    depth = 1.0 - depth
+                if depth.shape != (H, W):
+                    depth = cv2.resize(depth, (W, H), interpolation=cv2.INTER_LINEAR)
+                fw_raw_l, fw_raw_r = compute_fw_edge_widths(
+                    depth, args.divergence, args.convergence, W)
+            else:
+                fw_raw_l = fw_raw_r = 0.0
 
-        fw_px_l = round(fw_smooth_l)
-        fw_px_r = round(fw_smooth_r)
+            fw_smooth_l = _smooth(fw_raw_l, fw_smooth_l)
+            fw_smooth_r = _smooth(fw_raw_r, fw_smooth_r)
 
-        # Balken setzen — linke Kante ins linke Auge, rechte Kante ins rechte Auge
-        if fw_px_l > 0:
-            left[:, :fw_px_l] = 0
-        if fw_px_r > 0:
-            right[:, W - fw_px_r:] = 0
+            fw_px_l = round(fw_smooth_l)
+            fw_px_r = round(fw_smooth_r)
 
-        if fmt == "lr":
-            writer_l.stdin.write(left.tobytes())
-            writer_r.stdin.write(right.tobytes())
-        else:
-            frame = make_anaglyph(left, right, args.anaglyph_method)
-            writer.stdin.write(frame.tobytes())
+            # Balken setzen — linke Kante ins linke Auge, rechte Kante ins rechte Auge
+            if fw_px_l > 0:
+                left[:, :fw_px_l] = 0
+            if fw_px_r > 0:
+                right[:, W - fw_px_r:] = 0
+
+            if fmt == "lr":
+                writer_l.stdin.write(left.tobytes())
+                writer_r.stdin.write(right.tobytes())
+            else:
+                frame = make_anaglyph(left, right, args.anaglyph_method)
+                writer.stdin.write(frame.tobytes())
+    finally:
+        # Endet ein Strom früher, würde der ffmpeg-Prozess des längeren sonst
+        # an der vollen Pipe hängen bleiben.
+        left_stream.close()
+        right_stream.close()
+        if depth_stream is not None:
+            depth_stream.close()
 
     if fmt == "lr":
         writer_l.stdin.close()

@@ -103,6 +103,12 @@ Bar width comes from `compute_fw_edge_widths(depth, divergence, convergence, W)`
 
 **This stage assumes a single fixed convergence plane.** Stage 2's `--floating-window` computes the bars from the *per-frame* plane and therefore also works with `--convergence-mode sod_v1`; this standalone tool cannot know that plane and would place bars against the wrong reference (measured on the example clip: 9–12 px bars where zero were needed). For sod_v1 clips use `depth2stereo --floating-window` instead — it is the better path anyway, since it applies the bars to the L/R eyes before the output format is built and needs no extra re-encode.
 
+### Shared video I/O (`src/depth_pro/cli/videoio.py`)
+
+Stages 2 and 3 read RGB and depth **frame by frame**, never as a whole clip — a 7000-frame 1920×820 sequence would be >40 GB as float32 depth plus ~33 GB of RGB, which got the process OOM-killed (exit code 137). `rgb_frame_stream()` and `DepthSource.frames()` are generators over the ffmpeg pipe; `DepthSource` also streams `.npz` (including `savez_compressed`) member-wise via `zipfile`, so peak RSS stays under 1 GB regardless of clip length. `DepthSource.frames()` may be called repeatedly for a fresh pass — `depth2stereo --norm-mode global` uses one to sample percentiles (200 frames × 20 000 px) before the real run.
+
+This module is a leaf on purpose: `depth2stereo.py` imports `compute_fw_edge_widths` from `floating_window.py`, so shared readers must not live in either of them.
+
 ### GUIs
 
 `depth2stereo_gui.py` and `floating_window_gui.py` (repo root) are tkinter front-ends that build a command line and run the corresponding `.sh` script via `subprocess`, streaming output. `floating_window.py` also has its own GUI module at `src/depth_pro/cli/floating_window.py`. Console entry points (`pyproject.toml`): `depth-pro-run`, `depth2stereo`, `floating-window`.
