@@ -33,28 +33,135 @@ def get_torch_device() -> torch.device:
 # I/O helpers
 # ---------------------------------------------------------------------------
 
-def load_depth_source(path: Path) -> np.ndarray:
-    p = str(path)
-    if path.suffix == ".npz":
-        data = np.load(p)
-        arr = data[list(data.keys())[0]].astype(np.float32)
-        return arr  # (N, H, W)
+def _read_exact(stream, nbytes: int) -> bytes:
+    """Genau nbytes lesen; am Stromende weniger (bzw. b'')."""
+    chunks = []
+    remaining = nbytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
-    # Depth video: decode with ffmpeg into numpy
+
+def probe_frame_count(path: str) -> int:
+    """Framezahl eines Videos ermitteln (nb_frames, sonst Pakete zählen)."""
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", p],
+         "-show_entries", "stream=nb_frames", "-of", "csv=p=0", path],
         capture_output=True, text=True, check=True
     )
-    w, h = map(int, probe.stdout.strip().split(","))
-    cmd = ["ffmpeg", "-v", "error", "-i", p, "-f", "rawvideo", "-pix_fmt", "gray16be", "pipe:1"]
+    value = probe.stdout.strip().rstrip(",")
+    if value.isdigit() and int(value) > 0:
+        return int(value)
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path],
+        capture_output=True, text=True, check=True
+    )
+    value = probe.stdout.strip().rstrip(",")
+    return int(value) if value.isdigit() else 0
+
+
+def rgb_frame_stream(path: str, w: int, h: int):
+    """BGR-Frames (H, W, 3) uint8 sequenziell aus dem Video streamen."""
+    cmd = ["ffmpeg", "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    raw = proc.stdout.read()
-    proc.wait()
-    frames = np.frombuffer(raw, dtype=">u2").reshape(-1, h, w).astype(np.float32)
-    # depth maps were stored as (1 - depth_norm) * 65535 — invert back
-    frames = 1.0 - frames / 65535.0
-    return frames
+    nbytes = w * h * 3
+    try:
+        while True:
+            buf = _read_exact(proc.stdout, nbytes)
+            if len(buf) < nbytes:
+                break
+            yield np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3)
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+
+class DepthSource:
+    """Sequenzieller Zugriff auf die Tiefenframes — ohne den Clip komplett in den RAM zu laden.
+
+    Ein 7000-Frame-Clip in 1920×820 wären als float32-Array über 40 GB; deshalb liefert
+    ``frames()`` einen frischen Durchlauf Frame für Frame. Mehrfachaufrufe sind erlaubt
+    (die globale Normalisierung braucht einen Vorlauf über eine Stichprobe).
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.is_npz = path.suffix == ".npz"
+        if self.is_npz:
+            import zipfile
+            with zipfile.ZipFile(str(path)) as zf:
+                names = zf.namelist()
+                self._member = "depth.npy" if "depth.npy" in names else names[0]
+                with zf.open(self._member) as fh:
+                    shape, fortran, dtype = _read_npy_header(fh)
+            if fortran or len(shape) != 3:
+                raise ValueError(
+                    f"NPZ '{path}' hat ein unerwartetes Layout (shape={shape}, "
+                    f"fortran_order={fortran}) — erwartet wird (N, H, W) in C-Ordnung."
+                )
+            self.n_frames, self.height, self.width = shape
+            self._dtype = dtype
+        else:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+                capture_output=True, text=True, check=True
+            )
+            self.width, self.height = map(int, probe.stdout.strip().split(","))
+            self.n_frames = probe_frame_count(str(path))
+
+    def frames(self):
+        """Neuer sequenzieller Durchlauf; liefert (H, W) float32 in Nah=0/Fern=1-Konvention."""
+        if self.is_npz:
+            yield from self._npz_frames()
+        else:
+            yield from self._video_frames()
+
+    def _npz_frames(self):
+        import zipfile
+        nbytes = self.height * self.width * self._dtype.itemsize
+        with zipfile.ZipFile(str(self.path)) as zf:
+            with zf.open(self._member) as fh:
+                _read_npy_header(fh)
+                for _ in range(self.n_frames):
+                    buf = _read_exact(fh, nbytes)
+                    if len(buf) < nbytes:
+                        break
+                    yield np.frombuffer(buf, dtype=self._dtype).reshape(
+                        self.height, self.width).astype(np.float32)
+
+    def _video_frames(self):
+        cmd = ["ffmpeg", "-v", "error", "-i", str(self.path),
+               "-f", "rawvideo", "-pix_fmt", "gray16be", "pipe:1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        nbytes = self.height * self.width * 2
+        try:
+            while True:
+                buf = _read_exact(proc.stdout, nbytes)
+                if len(buf) < nbytes:
+                    break
+                arr = np.frombuffer(buf, dtype=">u2").reshape(
+                    self.height, self.width).astype(np.float32)
+                # Depthmaps liegen als (1 - depth_norm) * 65535 vor — zurückdrehen
+                yield 1.0 - arr / 65535.0
+        finally:
+            proc.stdout.close()
+            proc.wait()
+
+
+def _read_npy_header(fh):
+    """(shape, fortran_order, dtype) aus einem .npy-Stream lesen; Position bleibt am Datenanfang."""
+    version = np.lib.format.read_magic(fh)
+    if version == (1, 0):
+        return np.lib.format.read_array_header_1_0(fh)
+    if version == (2, 0):
+        return np.lib.format.read_array_header_2_0(fh)
+    raise ValueError(f"Nicht unterstützte .npy-Version: {version}")
 
 
 def get_fps(video_path: str, override: str = None) -> str:
@@ -585,43 +692,45 @@ def run(args):
     print(f"🎛  Format: {fmt}{anaglyph_info} | Methode: {args.inpainting} | "
           f"Auge: {args.synthetic_view} | Divergenz: {args.divergence}% | Konvergenz: {conv_info}")
 
-    print("📂 Lade Tiefendaten...")
-    depths = load_depth_source(args.depth)
-    N = depths.shape[0]
-    print(f"   -> {N} Frames, Shape: {depths.shape}")
+    print("📂 Öffne Tiefendaten...")
+    depth_source = DepthSource(args.depth)
+    N = depth_source.n_frames
+    print(f"   -> {N} Frames, {depth_source.width}×{depth_source.height}")
 
-    print("🎬 Dekodiere Videoframes...")
-    cmd = ["ffmpeg", "-v", "error", "-i", video_path,
-           "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    raw = proc.stdout.read()
-    proc.wait()
-    n_vid_frames = len(raw) // (W * H * 3)
-    video_frames = np.frombuffer(raw, dtype=np.uint8).reshape(n_vid_frames, H, W, 3)
-
-    n_frames = min(N, n_vid_frames)
-    print(f"   -> {n_frames} gemeinsame Frames")
+    n_vid_frames = probe_frame_count(video_path)
+    n_frames = min(N, n_vid_frames) if n_vid_frames else N
+    print(f"🎬 {n_frames} gemeinsame Frames (RGB und Tiefe werden gestreamt)")
 
     # Normalisierungs-Skala bestimmen.
     # 'global': feste, perzentil-gekürzte Min/Max-Skala über den GESAMTEN Clip — die
     # Konvergenzebene (depth_norm == convergence) bleibt fix, auch wenn nahe Objekte das
     # Bild verlassen. 'none': geladene Tiefe unverändert (nur auf [0,1] geklemmt).
     if args.norm_mode == "global":
-        _vals = depths[:n_frames].reshape(-1)
-        if _vals.size > 4_000_000:
-            _vals = _vals[np.linspace(0, _vals.size - 1, 4_000_000).astype(np.int64)]
+        # Vorlauf über eine Stichprobe (max. 200 Frames × 20 000 Pixel = 4 Mio. Werte).
+        # Ein voller Clip passt bei langen Sequenzen nicht in den RAM, die Perzentile
+        # sind aus dieser Stichprobe aber praktisch identisch.
+        print("📊 Ermittle globale Tiefenskala (Stichprobe)...")
+        step = max(1, n_frames // 200)
+        samples = []
+        for idx, raw_depth in enumerate(depth_source.frames()):
+            if idx >= n_frames:
+                break
+            if idx % step:
+                continue
+            flat = raw_depth.reshape(-1)
+            if flat.size > 20_000:
+                flat = flat[np.linspace(0, flat.size - 1, 20_000).astype(np.int64)]
+            samples.append(np.array(flat))
+        _vals = np.concatenate(samples)
         g_min = float(np.percentile(_vals, args.norm_clip))
         g_max = float(np.percentile(_vals, 100.0 - args.norm_clip))
         if g_max - g_min < 1e-6:  # Fallback bei (fast) konstanter Tiefe
-            g_min, g_max = float(depths[:n_frames].min()), float(depths[:n_frames].max())
+            g_min, g_max = float(_vals.min()), float(_vals.max())
+        del _vals, samples
         print(f"📊 Tiefen-Normalisierung: global [{g_min:.3f}, {g_max:.3f}] (Clip {args.norm_clip}%)")
     else:  # none
         g_min = g_max = None
         print("📊 Tiefen-Normalisierung: keine (Quelle unverändert, auf [0,1] geklemmt)")
-        _dmax = float(depths[:n_frames].max())
-        if _dmax > 1.5:
-            print(f"⚠️  Quelle wirkt nicht normalisiert (max={_dmax:.2f}). 'none' ist für bereits "
-                  f"normalisierte Depthmaps gedacht — rohe NPZ in Metern → 'global' verwenden.")
 
     if fmt == "lr":
         out_l = output_prefix + "_L.mp4"
@@ -657,10 +766,20 @@ def run(args):
         convergence_estimator.model = convergence_estimator.model.to(device)
         convergence_estimator.reset()
 
-    def _preprocess(i):
-        """Frame i vorverarbeiten → (rgb, depth_norm, pad_h, pad_w, fw_raw, convergence)."""
-        rgb = video_frames[i]
-        raw_depth = depths[i]
+    # Bei --norm-mode none einmalig warnen, sobald ein Frame offensichtlich
+    # unnormalisiert ist (rohe Meter statt [0,1]).
+    norm_warned = False
+
+    def _preprocess(rgb, raw_depth):
+        """Frame vorverarbeiten → (rgb, depth_norm, pad_h, pad_w, fw_raw, convergence)."""
+        nonlocal norm_warned
+        if args.norm_mode != "global" and not norm_warned:
+            _dmax = float(raw_depth.max())
+            if _dmax > 1.5:
+                norm_warned = True
+                print(f"\n⚠️  Quelle wirkt nicht normalisiert (max={_dmax:.2f}). 'none' ist für "
+                      f"bereits normalisierte Depthmaps gedacht — rohe NPZ in Metern → "
+                      f"'global' verwenden.")
         if raw_depth.shape != (H, W):
             raw_depth = cv2.resize(raw_depth, (W, H), interpolation=cv2.INTER_LINEAR)
 
@@ -751,6 +870,10 @@ def run(args):
 
     print("🔄 Verarbeite Frames...")
 
+    # RGB und Tiefe laufen im Gleichschritt; zip() endet mit dem kürzeren Strom, die
+    # Framezahlen aus ffprobe dienen nur der Fortschrittsanzeige.
+    frame_pairs = zip(rgb_frame_stream(video_path, W, H), depth_source.frames())
+
     if args.inpainting in ("forward_inpaint", "mlbw_inpaint"):
         # Temporale Video-Inpaint-Modelle (iw3 ForwardInpaintVideo / MLBWInpaintVideo):
         # infer() liefert erst Ausgaben, wenn die interne 12-Frame-Queue voll ist;
@@ -775,8 +898,8 @@ def run(args):
                             pad_h, pad_w, fw_raw)
 
         pad_h = pad_w = 0
-        for i in tqdm(range(n_frames)):
-            rgb, depth_norm, pad_h, pad_w, fw_raw, convergence = _preprocess(i)
+        for rgb_in, depth_in in tqdm(frame_pairs, total=n_frames):
+            rgb, depth_norm, pad_h, pad_w, fw_raw, convergence = _preprocess(rgb_in, depth_in)
             fw_queue.append(fw_raw)
             c, d = _to_tensor(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), depth_norm, device)
             with torch.inference_mode(), nunif_autocast(device=str(device), enabled=use_amp):
@@ -797,8 +920,8 @@ def run(args):
             _emit(left, right, pad_h, pad_w)
     else:
         use_nunif = args.inpainting in NUNIF_METHODS
-        for i in tqdm(range(n_frames)):
-            rgb, depth_norm, pad_h, pad_w, fw_raw, convergence = _preprocess(i)
+        for rgb_in, depth_in in tqdm(frame_pairs, total=n_frames):
+            rgb, depth_norm, pad_h, pad_w, fw_raw, convergence = _preprocess(rgb_in, depth_in)
             if use_nunif:
                 left, right = apply_nunif_stereo(
                     rgb, depth_norm, args.inpainting,
