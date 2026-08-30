@@ -18,6 +18,7 @@ from tqdm import tqdm
 from depth_pro.cli.videoio import (
     DepthSource,
     probe_dimensions,
+    probe_fps_str,
     probe_frame_count,
     rgb_frame_stream,
 )
@@ -30,12 +31,7 @@ from depth_pro.cli.videoio import (
 def get_fps(video_path: str, override: str = None) -> str:
     if override:
         return override
-    result = subprocess.run(
-        ["ffprobe", "-v", "0", "-of", "default=noprint_wrappers=1:nokey=1",
-         "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", video_path],
-        capture_output=True, text=True, check=True
-    )
-    return result.stdout.strip()
+    return probe_fps_str(video_path)
 
 
 def open_ffmpeg_writer(path: str, fps: str, w: int, h: int):

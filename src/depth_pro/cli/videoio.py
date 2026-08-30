@@ -30,44 +30,49 @@ def read_exact(stream, nbytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def probe_dimensions(path: str) -> tuple[int, int]:
-    """(Breite, Höhe) des ersten Videostreams."""
+def ffprobe_entry(path: str, entries: str, *extra_args: str) -> str:
+    """Erste nicht-leere Ausgabezeile von ffprobe für -show_entries <entries>.
+
+    ffprobe ab Version 9 listet einen Stream zusätzlich innerhalb seiner
+    STREAM_GROUP und gibt ihn damit doppelt aus — aus "1920,696" wird "1920,696",
+    Leerzeile, "1920,696". Ältere Versionen lieferten genau eine Zeile. Deshalb
+    immer nur die erste Zeile auswerten statt die gesamte Ausgabe zu parsen.
+    """
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+         "-show_entries", entries, "-of", "csv=p=0", *extra_args, str(path)],
         capture_output=True, text=True, check=True
     )
-    w, h = map(int, result.stdout.strip().split(","))
+    for line in result.stdout.splitlines():
+        line = line.strip().rstrip(",")
+        if line:
+            return line
+    return ""
+
+
+def probe_dimensions(path: str) -> tuple[int, int]:
+    """(Breite, Höhe) des ersten Videostreams."""
+    w, h = map(int, ffprobe_entry(path, "stream=width,height").split(","))
     return w, h
 
 
 def probe_frame_count(path: str) -> int:
     """Framezahl eines Videos ermitteln (nb_frames, sonst Pakete zählen)."""
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True, check=True
-    )
-    value = probe.stdout.strip().rstrip(",")
+    value = ffprobe_entry(path, "stream=nb_frames")
     if value.isdigit() and int(value) > 0:
         return int(value)
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
-         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True, check=True
-    )
-    value = probe.stdout.strip().rstrip(",")
+    value = ffprobe_entry(path, "stream=nb_read_packets", "-count_packets")
     return int(value) if value.isdigit() else 0
+
+
+def probe_fps_str(path: str) -> str:
+    """Bildrate als ffmpeg-taugliche Zeichenkette ("24/1"), leer wenn unbekannt."""
+    return ffprobe_entry(path, "stream=r_frame_rate")
 
 
 def probe_fps(path: str) -> float:
     """Bildrate eines Videos als float (0.0, wenn nicht ermittelbar)."""
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True, check=True
-    )
-    value = result.stdout.strip().rstrip(",")
+    value = probe_fps_str(path)
     if "/" in value:
         num, den = value.split("/")
         return float(num) / float(den) if float(den) else 0.0
