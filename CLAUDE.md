@@ -108,7 +108,11 @@ Bar width comes from `compute_fw_edge_widths(depth, divergence, convergence, W)`
 
 The band/percentile/cap part of that lives in `edge_violations_px()` (uncapped p95 per edge) and `edge_widths_from_shift()` (same, clamped to `[_DFW_MIN_PX, W * max_frac]`). Both take a ready-made shift map, so the *source* of the parallax is pluggable: `compute_fw_edge_widths()` synthesizes it, `fw_overlay.py` measures it.
 
-`max_frac` defaults to `_DFW_MAX_FRAC` (7 % of the width — 134 px at 1920). Only `fw-overlay` exposes it, as `--max-bar-pct` (percent, allowed range `_DFW_MAX_FRAC_MIN`…`_DFW_MAX_FRAC_MAX` = 0.5…30 %); `floating-window` and `depth2stereo --floating-window` still use the fixed default. Footage with strong near parallax hits that ceiling and keeps its window violation — the run prints a warning when the cap actually bites.
+`max_frac` defaults to `_DFW_MAX_FRAC` (7 % of the width — 134 px at 1920). The cap exists because bar width follows the *measured* edge parallax, and a broken or extremely near depth value at the edge would otherwise pull half the frame black for a frame or two. It is a taste threshold, not physics.
+
+`max_frac_from_pct()` (in `floating_window.py`, next to the constant it validates against) converts the CLI percent to that fraction and enforces `_DFW_MAX_FRAC_MIN`…`_DFW_MAX_FRAC_MAX` = 0.5…100 %; **100 % means the bar may be as wide as the frame, i.e. no effective cap**. `describe_max_bar()` renders it for logs and GUIs (`7 % = 134 px` / `aus`).
+
+Exposed as `--max-bar-pct` by `depth2stereo` (forwarded through `depth2stereo.sh`'s two-value arg whitelist) and by `fw-overlay`; both GUIs offer a spinbox plus a "Deckelung ganz abschalten" checkbox that sends 100. The standalone `floating-window` tool still uses the fixed default.
 
 **This stage assumes a single fixed convergence plane.** Stage 2's `--floating-window` computes the bars from the *per-frame* plane and therefore also works with `--convergence-mode sod_v1`; this standalone tool cannot know that plane and would place bars against the wrong reference (measured on the example clip: 9–12 px bars where zero were needed). For sod_v1 clips use `depth2stereo --floating-window` instead — it is the better path anyway, since it applies the bars to the L/R eyes before the output format is built and needs no extra re-encode.
 
@@ -120,7 +124,7 @@ Because the disparity there is a real measurement in pixels, the bar width is me
 
 Consequences that follow from measured units:
 
-- `--max-bar-pct` raises or lowers the bar-width ceiling (default 7 % of the width); it is the one place the cap is adjustable, and `fw_overlay_gui.py` offers it as a spinbox that also drives the live preview.
+- `--max-bar-pct` raises or lowers the bar-width ceiling (default 7 % of the width, 100 = off); `fw_overlay_gui.py` offers it as a spinbox that also drives the live preview.
 - `--convergence-px` is the zero-parallax plane as a **disparity offset in pixels** (default 0 = footage already converged), matching the horizontal image translation you set in the NLE. Anything with `disp_px > d0` sits in front of the screen.
 - Output is a **ProRes 4444 `.mov` with alpha**: black bars, everything else fully transparent, as an overlay track. `--format lr | half-sbs | full-sbs | top-bottom` must match the stereo video you lay it over; `half-sbs` halves the bar widths, since the eyes are squeezed to W/2 there.
 - The render loop decodes **no RGB at all** — the bars are plain rectangles drawn into a zeroed BGRA buffer, and the L/R videos only supply geometry and fps.

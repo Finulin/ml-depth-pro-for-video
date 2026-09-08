@@ -91,9 +91,43 @@ def make_anaglyph(left_bgr: np.ndarray, right_bgr: np.ndarray, method: str) -> n
 _DFW_MIN_PX   = 2    # Mindestbalkenbreite in Pixeln — unterhalb kein Balken (Mikroflimmern vermeiden)
 _DFW_MAX_FRAC = 0.07  # Voreingestellte maximale Balkenbreite: 7 % der Bildbreite
 
-#: Erlaubter Bereich für eine abweichende Deckelung (fw-overlay --max-bar-pct).
+#: Erlaubter Bereich für eine abweichende Deckelung (--max-bar-pct).
+#: 1.0 = Balken darf so breit werden wie das Bild, also praktisch keine Deckelung.
 _DFW_MAX_FRAC_MIN = 0.005
-_DFW_MAX_FRAC_MAX = 0.30
+_DFW_MAX_FRAC_MAX = 1.0
+
+#: Ab hier gilt die Deckelung als abgeschaltet (nur noch für Meldungen relevant).
+_DFW_MAX_FRAC_OFF = 1.0
+
+
+def max_frac_from_pct(pct: float) -> float:
+    """--max-bar-pct (Prozent der Bildbreite) → Anteil, auf den erlaubten Bereich geprüft.
+
+    Wozu die Deckelung überhaupt da ist: die Balkenbreite folgt der gemessenen
+    Randparallaxe, und die kann bei kaputten oder extrem nahen Tiefenwerten am
+    Bildrand sehr groß werden. Ohne Obergrenze würde ein einzelnes fehlerhaftes
+    Frame das halbe Bild schwarz ziehen — der Balken kostet dann mehr Bild, als
+    die Fensterverletzung wert war, und er springt sichtbar. 7 % ist der Wert,
+    ab dem das erfahrungsgemäß auffällt; er ist keine physikalische Grenze.
+
+    Wer weiß, dass sein Material die Balken wirklich braucht, setzt den Wert
+    hoch oder auf 100 (= keine wirksame Deckelung, der Balken folgt dann
+    ungebremst der gemessenen Verletzung).
+    """
+    frac = pct / 100.0
+    if not _DFW_MAX_FRAC_MIN <= frac <= _DFW_MAX_FRAC_MAX:
+        raise ValueError(
+            f"--max-bar-pct {pct} liegt außerhalb von "
+            f"{_DFW_MAX_FRAC_MIN * 100:g}…{_DFW_MAX_FRAC_MAX * 100:g} %."
+        )
+    return frac
+
+
+def describe_max_bar(max_frac: float, W: int) -> str:
+    """Deckelung als Klartext für Log und GUI: '7 % = 134 px' oder 'aus'."""
+    if max_frac >= _DFW_MAX_FRAC_OFF:
+        return "aus"
+    return f"{max_frac * 100:g} % = {int(W * max_frac)} px"
 
 
 def edge_violations_px(shift_px: np.ndarray, W: int) -> Tuple[float, float]:

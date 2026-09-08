@@ -12,7 +12,14 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from depth_pro.cli.floating_window import compute_fw_edge_widths
+from depth_pro.cli.floating_window import (
+    _DFW_MAX_FRAC,
+    _DFW_MAX_FRAC_MAX,
+    _DFW_MAX_FRAC_MIN,
+    compute_fw_edge_widths,
+    describe_max_bar,
+    max_frac_from_pct,
+)
 from depth_pro.cli.videoio import (
     DepthSource,
     probe_dimensions,
@@ -550,6 +557,7 @@ def run(args):
     fps = get_fps(video_path, args.fps)
 
     W, H = probe_dimensions(video_path)
+    fw_max_frac = max_frac_from_pct(args.max_bar_pct)
 
     print(f"📐 Video: {W}×{H} @ {fps} fps | Device: {device}")
     anaglyph_info = f" | Anaglyphe: {args.anaglyph_method}" if fmt == "anaglyph" else ""
@@ -557,6 +565,9 @@ def run(args):
                  else f"sod_v1 @ {args.convergence} (EMA {args.convergence_ema_decay})")
     print(f"🎛  Format: {fmt}{anaglyph_info} | Methode: {args.inpainting} | "
           f"Auge: {args.synthetic_view} | Divergenz: {args.divergence}% | Konvergenz: {conv_info}")
+    if args.floating_window:
+        print(f"🪟 Floating Window: Glättung {args.fw_smoothing} Frames | "
+              f"Deckelung: {describe_max_bar(fw_max_frac, W)}")
 
     print("📂 Öffne Tiefendaten...")
     depth_source = DepthSource(args.depth)
@@ -667,7 +678,8 @@ def run(args):
         # Floating-Window-Breite (links, rechts GETRENNT) aus der ungepaddeten
         # Near-Konvention-Tiefe (W×H) ableiten, vor edge_dilation/reflect_pad.
         # Getrennte Kanten → das Auge ohne Randverletzung bleibt balkenfrei.
-        fw_raw = (compute_fw_edge_widths(depth_norm, args.divergence, convergence, W)
+        fw_raw = (compute_fw_edge_widths(depth_norm, args.divergence, convergence, W,
+                                         fw_max_frac)
                   if args.floating_window else (0.0, 0.0))
 
         depth_norm = apply_depth_edge_dilation(depth_norm, args.edge_dilation)
@@ -954,6 +966,14 @@ def main():
                              "nachgelagerten 'floating-window' nutzen: nur hier ist die "
                              "frameweise Konvergenzebene bekannt, gegen die die Balken "
                              "berechnet werden müssen.")
+    parser.add_argument("--max-bar-pct", type=float, default=_DFW_MAX_FRAC * 100,
+                        help=f"Deckelung der Floating-Window-Balkenbreite in Prozent der "
+                             f"Bildbreite (Standard: {_DFW_MAX_FRAC * 100:g} = "
+                             f"{int(1920 * _DFW_MAX_FRAC)} px bei 1920 px Breite). Sie schützt "
+                             f"vor Ausreißern in der Tiefenkarte, die sonst das halbe Bild "
+                             f"schwarz ziehen würden. Erlaubt: {_DFW_MAX_FRAC_MIN * 100:g}…"
+                             f"{_DFW_MAX_FRAC_MAX * 100:g}; {_DFW_MAX_FRAC_MAX * 100:g} "
+                             f"schaltet die Deckelung ab. Nur wirksam mit --floating-window.")
     parser.add_argument("--fw-smoothing", type=int, default=12,
                         help="Zeitliche Glättung der Floating-Window-Balken in Frames: Balken "
                              "erscheinen sofort, gleiten langsam aus (Standard: 12). Nur wirksam "
@@ -973,6 +993,13 @@ def main():
                   f"(Vorlage: {_NUNIF_CACHE / 'iw3' / 'inpaint_models.yml.sample'}).",
                   file=sys.stderr)
             sys.exit(1)
+    try:
+        # Früh prüfen: run() stolperte sonst erst nach dem Öffnen der Videos
+        # über einen unsinnigen Prozentwert.
+        max_frac_from_pct(args.max_bar_pct)
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
     run(args)
 
 

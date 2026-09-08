@@ -121,6 +121,9 @@ OPTIONEN:
                       Konvergenzebene bekannt, gegen die die Balken zu berechnen sind.
   --fw-smoothing N    Zeitliche Glättung der FW-Balken in Frames: sofort rein, langsam raus
                       (Standard: 12). Nur wirksam mit --floating-window.
+  --max-bar-pct P     Deckelung der FW-Balkenbreite in % der Bildbreite (Standard: 7 = 134 px
+                      bei 1920). Schützt vor Ausreißern in der Tiefenkarte, die sonst das
+                      halbe Bild schwarz zögen. Erlaubt 0.5…100; 100 schaltet die Deckelung ab.
   --fps N           FPS überschreiben (Standard: aus Quellvideo)
 
 BEISPIELE:
@@ -154,7 +157,7 @@ while [[ $# -gt 0 ]]; do
             DEPTH_OVERRIDE="$2"
             shift 2
             ;;
-        --format|--divergence|--convergence|--convergence-mode|--convergence-ema-decay|--inpainting|--inpaint-model|--synthetic-view|--anaglyph-method|--depth-near|--norm-mode|--norm-clip|--max-width|--edge-dilation|--inner-dilation|--outer-dilation|--reflect-pad-frac|--fps|--fw-smoothing)
+        --format|--divergence|--convergence|--convergence-mode|--convergence-ema-decay|--inpainting|--inpaint-model|--synthetic-view|--anaglyph-method|--depth-near|--norm-mode|--norm-clip|--max-width|--edge-dilation|--inner-dilation|--outer-dilation|--reflect-pad-frac|--fps|--fw-smoothing|--max-bar-pct)
             EXTRA_ARGS+=("$1" "$2")
             shift 2
             ;;

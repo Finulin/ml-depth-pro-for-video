@@ -42,13 +42,13 @@ try:
         _DFW_MAX_FRAC_MIN,
         find_depth_file,
         find_lr_files,
+        max_frac_from_pct,
     )
     from depth_pro.cli.fw_overlay import (
         DispScale,
         FwWidthTracker,
         base_name_from_left,
         find_disp_sidecar,
-        max_frac_from_pct,
     )
     from depth_pro.cli.videoio import (
         DepthSource,
@@ -320,20 +320,30 @@ class FwOverlayGUI(tk.Tk):
                                                         self._schedule_preview()))
         ttk.Label(fw_frame, text="Max. Balkenbreite (%):").grid(
             row=2, column=0, sticky="w", **pad)
-        ttk.Spinbox(fw_frame, textvariable=self.max_bar_var,
-                    from_=MAX_BAR_PCT_MIN, to=MAX_BAR_PCT_MAX,
-                    increment=0.5, width=6).grid(row=2, column=1, sticky="w", **pad)
+        self.max_bar_spin = ttk.Spinbox(fw_frame, textvariable=self.max_bar_var,
+                                        from_=MAX_BAR_PCT_MIN, to=MAX_BAR_PCT_MAX,
+                                        increment=0.5, width=6)
+        self.max_bar_spin.grid(row=2, column=1, sticky="w", **pad)
         self.max_bar_hint = ttk.Label(fw_frame, text="", foreground="gray")
         self.max_bar_hint.grid(row=2, column=2, sticky="w", padx=4)
+
+        self.max_bar_off_var = tk.BooleanVar(value=False)
+        self.max_bar_off_var.trace_add("write", lambda *_: (self._on_max_bar_off(),
+                                                            self._update_command(),
+                                                            self._update_max_bar_hint(),
+                                                            self._schedule_preview()))
+        ttk.Checkbutton(fw_frame, text="Deckelung ganz abschalten",
+                        variable=self.max_bar_off_var).grid(
+            row=3, column=1, columnspan=2, sticky="w", padx=8)
 
         self.smoothing_var = tk.IntVar(value=12)
         self.smoothing_var.trace_add("write", lambda *_: (self._update_command(),
                                                           self._schedule_preview()))
-        ttk.Label(fw_frame, text="Glättung (Frames):").grid(row=3, column=0, sticky="w", **pad)
+        ttk.Label(fw_frame, text="Glättung (Frames):").grid(row=4, column=0, sticky="w", **pad)
         ttk.Spinbox(fw_frame, textvariable=self.smoothing_var, from_=1, to=120,
-                    increment=1, width=6).grid(row=3, column=1, sticky="w", **pad)
+                    increment=1, width=6).grid(row=4, column=1, sticky="w", **pad)
         ttk.Label(fw_frame, text="Balken erscheinen sofort, gleiten über N Frames aus",
-                  foreground="gray").grid(row=3, column=2, sticky="w", padx=4)
+                  foreground="gray").grid(row=4, column=2, sticky="w", padx=4)
 
         # ── Ausgabe ──
         out_frame = ttk.LabelFrame(left_col, text="Ausgabe")
@@ -434,6 +444,17 @@ class FwOverlayGUI(tk.Tk):
                      f"Stattdessen starten mit: {env_python} {Path(__file__).name}",
                 foreground="red")
 
+    def _on_max_bar_off(self):
+        """Bei abgeschalteter Deckelung ist der Prozentwert bedeutungslos — Feld sperren."""
+        self.max_bar_spin.configure(
+            state="disabled" if self.max_bar_off_var.get() else "normal")
+
+    def _max_bar_pct(self):
+        """Wirksamer Prozentwert: der Regler, oder das Maximum bei 'Deckelung aus'."""
+        if self.max_bar_off_var.get():
+            return MAX_BAR_PCT_MAX
+        return float(self.max_bar_var.get())
+
     def _update_max_bar_hint(self):
         """Deckelung in Pixeln der aktuellen Clipbreite anzeigen.
 
@@ -441,12 +462,15 @@ class FwOverlayGUI(tk.Tk):
         allein sagt wenig.
         """
         try:
-            pct = float(self.max_bar_var.get())
+            pct = self._max_bar_pct()
         except (tk.TclError, ValueError):
             return
-        text = "% der Bildbreite je Kante — breiter deckt mehr Verletzung ab"
-        if self._clip is not None:
+        if self.max_bar_off_var.get():
+            text = "aus — der Balken folgt der gemessenen Verletzung ungebremst"
+        elif self._clip is not None:
             text = f"= {int(self._clip.width * pct / 100.0)} px bei {self._clip.width} px Breite"
+        else:
+            text = "% der Bildbreite je Kante — breiter deckt mehr Verletzung ab"
         self.max_bar_hint.configure(text=text)
 
     def _status_row(self, parent, row, label):
@@ -535,7 +559,7 @@ class FwOverlayGUI(tk.Tk):
                                    float(self.d0_var.get()),
                                    int(self.smoothing_var.get()),
                                    self.eye_var.get(),
-                                   float(self.max_bar_var.get()))
+                                   self._max_bar_pct())
         except (tk.TclError, ValueError):
             return   # halb eingetippter Zahlenwert im Spinbox-Feld
 
@@ -585,7 +609,7 @@ class FwOverlayGUI(tk.Tk):
         cmd += ["--format", self.format_var.get()]
         try:
             cmd += ["--convergence-px", f"{float(self.d0_var.get()):.2f}"]
-            cmd += ["--max-bar-pct", f"{float(self.max_bar_var.get()):g}"]
+            cmd += ["--max-bar-pct", f"{self._max_bar_pct():g}"]
             cmd += ["--smoothing", str(int(self.smoothing_var.get()))]
         except (tk.TclError, ValueError):
             return []

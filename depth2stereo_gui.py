@@ -13,6 +13,30 @@ from tkinter import filedialog, ttk
 
 SCRIPT = Path(__file__).parent / "depth2stereo.sh"
 
+# Deckelung der Floating-Window-Balkenbreite in Prozent der Bildbreite.
+# Die Werte gehören zu floating_window.py; diese GUI baut aber nur eine
+# Kommandozeile und darf das Paket nicht zwingend brauchen (sie läuft oft unter
+# der Anaconda-Basis-Env). Deshalb Literale mit optionalem Abgleich.
+DEFAULT_MAX_BAR_PCT = 7.0
+MAX_BAR_PCT_MIN = 0.5
+MAX_BAR_PCT_MAX = 100.0
+try:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+    from depth_pro.cli.floating_window import (
+        _DFW_MAX_FRAC,
+        _DFW_MAX_FRAC_MAX,
+        _DFW_MAX_FRAC_MIN,
+    )
+
+    # round(): 0.07 * 100 ergibt 7.000000000000001 und stünde so in der Spinbox.
+    DEFAULT_MAX_BAR_PCT = round(_DFW_MAX_FRAC * 100, 3)
+    MAX_BAR_PCT_MIN = round(_DFW_MAX_FRAC_MIN * 100, 3)
+    MAX_BAR_PCT_MAX = round(_DFW_MAX_FRAC_MAX * 100, 3)
+except ImportError:                                          # pragma: no cover
+    pass
+
 # Fortschrittsmarken in der Ausgabe von depth2stereo.sh / depth2stereo.py.
 # tqdm schreibt zwar mit \r, Python uebersetzt das im Textmodus aber zu \n —
 # jede Aktualisierung kommt daher als eigene Zeile an.
@@ -341,6 +365,24 @@ class Depth2StereoGUI(tk.Tk):
             fw_frame, 1, "FW-Glättung (Frames):", ttk.Spinbox,
             dict(textvariable=self.fw_smoothing_var, from_=1, to=120, width=20))
 
+        # Deckelung der Balkenbreite: begrenzt, wie breit ein Balken werden darf,
+        # damit ein Ausreißer in der Tiefenkarte nicht das halbe Bild schwarz zieht.
+        # Wer weiß, dass sein Material die Balken braucht, hebt sie an oder ab.
+        self.max_bar_var = tk.DoubleVar(value=DEFAULT_MAX_BAR_PCT)
+        self.max_bar_var.trace_add("write", lambda *_: self._update_command())
+        self.max_bar_spin = self._row(
+            fw_frame, 2, "Max. Balkenbreite (%):", ttk.Spinbox,
+            dict(textvariable=self.max_bar_var, from_=MAX_BAR_PCT_MIN,
+                 to=MAX_BAR_PCT_MAX, increment=0.5, width=20))
+
+        self.max_bar_off_var = tk.BooleanVar(value=False)
+        self.max_bar_off_var.trace_add(
+            "write", lambda *_: (self._on_floating_window_change(), self._update_command()))
+        self.max_bar_off_check = ttk.Checkbutton(
+            fw_frame, text="Deckelung ganz abschalten (Balken folgt der Tiefenkarte ungebremst)",
+            variable=self.max_bar_off_var)
+        self.max_bar_off_check.grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+
         # ── Befehlsvorschau (volle Breite) ──
         cmd_frame = ttk.LabelFrame(self, text="Befehl")
         cmd_frame.grid(row=2, column=0, columnspan=2, sticky="ew", **pad)
@@ -456,6 +498,12 @@ class Depth2StereoGUI(tk.Tk):
     def _on_floating_window_change(self):
         state = "normal" if self.floating_window_var.get() else "disabled"
         self.fw_smoothing_spin.configure(state=state)
+        self.max_bar_off_check.configure(state=state)
+        # Bei abgeschalteter Deckelung ist der Prozentwert bedeutungslos — das Feld
+        # bleibt sichtbar, aber gesperrt, damit klar ist, dass es gerade nichts tut.
+        self.max_bar_spin.configure(
+            state="normal" if state == "normal" and not self.max_bar_off_var.get()
+            else "disabled")
 
     def _build_command(self):
         target = self.input_var.get().strip()
@@ -493,6 +541,9 @@ class Depth2StereoGUI(tk.Tk):
                 cmd += ["--inpaint-model", self.inpaint_model_var.get().strip()]
         if self.floating_window_var.get():
             cmd += ["--floating-window", "--fw-smoothing", str(self.fw_smoothing_var.get())]
+            pct = (MAX_BAR_PCT_MAX if self.max_bar_off_var.get()
+                   else float(self.max_bar_var.get()))
+            cmd += ["--max-bar-pct", f"{pct:g}"]
         return cmd
 
     def _update_command(self):

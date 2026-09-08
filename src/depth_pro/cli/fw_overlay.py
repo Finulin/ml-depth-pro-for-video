@@ -26,11 +26,14 @@ from depth_pro.cli.floating_window import (
     _DFW_MAX_FRAC,
     _DFW_MAX_FRAC_MAX,
     _DFW_MAX_FRAC_MIN,
+    _DFW_MAX_FRAC_OFF,
+    describe_max_bar,
     edge_violations_px,
     edge_widths_from_shift,
     find_depth_file,
     find_lr_files,
     get_fps,
+    max_frac_from_pct,
 )
 from depth_pro.cli.videoio import DepthSource, probe_dimensions, probe_frame_count
 
@@ -154,22 +157,6 @@ class FwWidthTracker:
     def max_bar_px(self, W: int) -> int:
         """Obergrenze der Balkenbreite in Pixeln für diesen Durchlauf."""
         return int(W * self.max_frac)
-
-
-def max_frac_from_pct(pct: float) -> float:
-    """--max-bar-pct (Prozent der Bildbreite) → Anteil, auf den erlaubten Bereich geprüft.
-
-    Nach oben begrenzt, weil ein Balken irgendwann mehr Bild kostet als die
-    Randverletzung, die er kaschiert; nach unten, damit die Deckelung nicht
-    unter die Mindestbalkenbreite rutscht und jeden Balken verschluckt.
-    """
-    frac = pct / 100.0
-    if not _DFW_MAX_FRAC_MIN <= frac <= _DFW_MAX_FRAC_MAX:
-        raise ValueError(
-            f"--max-bar-pct {pct} liegt außerhalb von "
-            f"{_DFW_MAX_FRAC_MIN * 100:g}…{_DFW_MAX_FRAC_MAX * 100:g} %."
-        )
-    return frac
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +317,7 @@ def run(args):
 
     print(f"📐 Auflösung: {W}×{H} @ {fps} fps | Format: {args.format} | "
           f"d0: {args.convergence_px:.1f} px | Glättung: {args.smoothing} | "
-          f"max. Balken: {args.max_bar_pct:g} % = {int(W * max_frac)} px")
+          f"Deckelung: {describe_max_bar(max_frac, W)}")
 
     depth_source = DepthSource(depth_path)
     n_left = probe_frame_count(str(left_path))
@@ -385,9 +372,9 @@ def run(args):
 
     cap_px = tracker.max_bar_px(W)
     print(f"📊 Maximale Balkenbreite: links {max_l} px, rechts {max_r} px")
-    if max(max_l, max_r) >= cap_px:
+    if max_frac < _DFW_MAX_FRAC_OFF and max(max_l, max_r) >= cap_px:
         print(f"⚠️  Die Deckelung greift ({cap_px} px = {args.max_bar_pct:g} % der Breite) — "
-              f"für stärkere Balken --max-bar-pct erhöhen.")
+              f"für stärkere Balken --max-bar-pct erhöhen (100 = aus).")
     if max_l == 0 and max_r == 0:
         print("⚠️  Nirgends ein Balken — d0 liegt vermutlich zu hoch "
               "(alles hinter der Leinwandebene).")
@@ -422,11 +409,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "dem horizontalen Bildversatz (HIT), den du im Schnitt setzt.")
     parser.add_argument("--max-bar-pct", type=float, default=_DFW_MAX_FRAC * 100,
                         help=f"Deckelung der Balkenbreite in Prozent der Bildbreite "
-                             f"(Standard: {_DFW_MAX_FRAC * 100:g}). Bei 1920 px je Auge sind "
-                             f"das {int(1920 * _DFW_MAX_FRAC)} px. Material mit kräftiger "
-                             f"Nahparallaxe braucht mehr, sonst bleibt die Randverletzung "
-                             f"trotz Balken stehen. Erlaubt: "
-                             f"{_DFW_MAX_FRAC_MIN * 100:g}…{_DFW_MAX_FRAC_MAX * 100:g}.")
+                             f"(Standard: {_DFW_MAX_FRAC * 100:g} = "
+                             f"{int(1920 * _DFW_MAX_FRAC)} px bei 1920 px je Auge). Sie "
+                             f"schützt vor Ausreißern in der Tiefenkarte, die sonst das halbe "
+                             f"Bild schwarz ziehen würden. Material mit kräftiger Nahparallaxe "
+                             f"braucht mehr, sonst bleibt die Randverletzung trotz Balken "
+                             f"stehen. Erlaubt: {_DFW_MAX_FRAC_MIN * 100:g}…"
+                             f"{_DFW_MAX_FRAC_MAX * 100:g}; "
+                             f"{_DFW_MAX_FRAC_MAX * 100:g} schaltet die Deckelung ab.")
     parser.add_argument("--smoothing", type=int, default=12,
                         help="Glättung in Frames: Balken erscheinen sofort, "
                              "gleiten langsam aus (Standard: 12)")
