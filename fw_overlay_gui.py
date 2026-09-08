@@ -23,18 +23,32 @@ PREVIEW_MAX_W = 640          # Anzeigebreite der Vorschau in Pixeln
 PREVIEW_MAX_H = 400          # Anzeigehöhe — begrenzt auch Hochformat-Clips
 PREVIEW_DEBOUNCE_MS = 150    # Ruhezeit, bevor ein Slider-Wert eine Vorschau auslöst
 
+# Deckelung der Balkenbreite in Prozent der Bildbreite. Werte gespiegelt aus
+# floating_window.py — die GUI muss ohne die Vorschau-Importe auskommen können,
+# unten werden sie durch die echten Konstanten ersetzt, sobald der Import steht.
+_DEFAULT_MAX_BAR_PCT = 7.0
+MAX_BAR_PCT_MIN = 0.5
+MAX_BAR_PCT_MAX = 30.0
+
 # Die Vorschau rechnet selbst und braucht dafür das Paket samt cv2 und PIL.
 # Fehlt etwas (GUI außerhalb der Conda-Env gestartet), bleibt der Rest der GUI
 # benutzbar und nur die Vorschau meldet sich ab.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 try:
     import cv2
-    from depth_pro.cli.floating_window import find_depth_file, find_lr_files
+    from depth_pro.cli.floating_window import (
+        _DFW_MAX_FRAC,
+        _DFW_MAX_FRAC_MAX,
+        _DFW_MAX_FRAC_MIN,
+        find_depth_file,
+        find_lr_files,
+    )
     from depth_pro.cli.fw_overlay import (
         DispScale,
         FwWidthTracker,
         base_name_from_left,
         find_disp_sidecar,
+        max_frac_from_pct,
     )
     from depth_pro.cli.videoio import (
         DepthSource,
@@ -44,6 +58,11 @@ try:
         rgb_frame_stream,
     )
     from PIL import Image, ImageTk
+
+    # round(): 0.07 * 100 ergibt 7.000000000000001 und stünde so in der Spinbox.
+    _DEFAULT_MAX_BAR_PCT = round(_DFW_MAX_FRAC * 100, 3)
+    MAX_BAR_PCT_MIN = round(_DFW_MAX_FRAC_MIN * 100, 3)
+    MAX_BAR_PCT_MAX = round(_DFW_MAX_FRAC_MAX * 100, 3)
 
     PREVIEW_IMPORT_ERROR = None
 except ImportError as exc:                                  # pragma: no cover
@@ -151,13 +170,19 @@ class PreviewWorker:
     Vorlauf eine gute Näherung, kein exaktes Nachspielen des ganzen Clips.
     """
 
-    def __init__(self, clip: Clip, frame_idx, convergence_px, smoothing, eye):
-        """Auftrag festhalten; gerechnet wird erst in run()."""
+    def __init__(self, clip: Clip, frame_idx, convergence_px, smoothing, eye, max_bar_pct):
+        """Auftrag festhalten; gerechnet wird erst in run().
+
+        max_bar_pct wird hier schon geprüft, damit ein unsinniger Wert im
+        Spinbox-Feld die Vorschau überspringt statt sie fehlschlagen zu lassen.
+        """
         self.clip = clip
         self.frame_idx = frame_idx
         self.convergence_px = convergence_px
         self.smoothing = max(1, smoothing)
         self.eye = eye
+        self.max_bar_pct = max_bar_pct
+        self.max_frac = max_frac_from_pct(max_bar_pct)
 
     def run(self):
         """(BGR-Bild mit Balken, Statuszeile) — oder (None, Fehlertext)."""
@@ -167,7 +192,8 @@ class PreviewWorker:
         start = self.frame_idx - lead
 
         depth_source = DepthSource(clip.depth)
-        tracker = FwWidthTracker(clip.scale, self.convergence_px, self.smoothing)
+        tracker = FwWidthTracker(clip.scale, self.convergence_px, self.smoothing,
+                                 self.max_frac)
         fw_l = fw_r = 0
         seen = 0
         stream = depth_source.frames(start=start, count=lead + 1)
@@ -209,11 +235,12 @@ class PreviewWorker:
     def _status(self, tracker, fw_l, fw_r, W):
         viol_l, viol_r = tracker.last_violation
         raw_l, raw_r = tracker.last_raw
-        cap = FwWidthTracker.max_bar_px(W)
+        cap = tracker.max_bar_px(W)
         text = (f"Randparallaxe (p95): links {viol_l:.1f} px, rechts {viol_r:.1f} px   |   "
                 f"Balken roh {raw_l}/{raw_r} px → geglättet {fw_l}/{fw_r} px")
         if max(viol_l, viol_r) > cap:
-            text += f"   ⚠ Deckelung greift ({cap} px = 7 % der Breite)"
+            text += (f"   ⚠ Deckelung greift ({cap} px = {self.max_bar_pct:g} % "
+                     f"der Breite)")
         return text
 
 
@@ -234,6 +261,7 @@ class FwOverlayGUI(tk.Tk):
         self._reset_progress()
         self._build_ui()
         self._update_command()
+        self._update_max_bar_hint()
 
     # ── UI aufbauen ──────────────────────────────────────────────────────────
 
@@ -286,14 +314,26 @@ class FwOverlayGUI(tk.Tk):
         self.d0_hint = ttk.Label(fw_frame, text="", foreground="gray")
         self.d0_hint.grid(row=1, column=1, columnspan=2, sticky="w", padx=8)
 
+        self.max_bar_var = tk.DoubleVar(value=_DEFAULT_MAX_BAR_PCT)
+        self.max_bar_var.trace_add("write", lambda *_: (self._update_command(),
+                                                        self._update_max_bar_hint(),
+                                                        self._schedule_preview()))
+        ttk.Label(fw_frame, text="Max. Balkenbreite (%):").grid(
+            row=2, column=0, sticky="w", **pad)
+        ttk.Spinbox(fw_frame, textvariable=self.max_bar_var,
+                    from_=MAX_BAR_PCT_MIN, to=MAX_BAR_PCT_MAX,
+                    increment=0.5, width=6).grid(row=2, column=1, sticky="w", **pad)
+        self.max_bar_hint = ttk.Label(fw_frame, text="", foreground="gray")
+        self.max_bar_hint.grid(row=2, column=2, sticky="w", padx=4)
+
         self.smoothing_var = tk.IntVar(value=12)
         self.smoothing_var.trace_add("write", lambda *_: (self._update_command(),
                                                           self._schedule_preview()))
-        ttk.Label(fw_frame, text="Glättung (Frames):").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Label(fw_frame, text="Glättung (Frames):").grid(row=3, column=0, sticky="w", **pad)
         ttk.Spinbox(fw_frame, textvariable=self.smoothing_var, from_=1, to=120,
-                    increment=1, width=6).grid(row=2, column=1, sticky="w", **pad)
+                    increment=1, width=6).grid(row=3, column=1, sticky="w", **pad)
         ttk.Label(fw_frame, text="Balken erscheinen sofort, gleiten über N Frames aus",
-                  foreground="gray").grid(row=2, column=2, sticky="w", padx=4)
+                  foreground="gray").grid(row=3, column=2, sticky="w", padx=4)
 
         # ── Ausgabe ──
         out_frame = ttk.LabelFrame(left_col, text="Ausgabe")
@@ -394,6 +434,21 @@ class FwOverlayGUI(tk.Tk):
                      f"Stattdessen starten mit: {env_python} {Path(__file__).name}",
                 foreground="red")
 
+    def _update_max_bar_hint(self):
+        """Deckelung in Pixeln der aktuellen Clipbreite anzeigen.
+
+        Die Pixelzahl ist die Größe, die man am Bild beurteilt; die Prozentangabe
+        allein sagt wenig.
+        """
+        try:
+            pct = float(self.max_bar_var.get())
+        except (tk.TclError, ValueError):
+            return
+        text = "% der Bildbreite je Kante — breiter deckt mehr Verletzung ab"
+        if self._clip is not None:
+            text = f"= {int(self._clip.width * pct / 100.0)} px bei {self._clip.width} px Breite"
+        self.max_bar_hint.configure(text=text)
+
     def _status_row(self, parent, row, label):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
         value = ttk.Label(parent, text="—", foreground="gray")
@@ -448,6 +503,7 @@ class FwOverlayGUI(tk.Tk):
         if not self.output_var.get().strip():
             self.output_var.set(str(clip.left.parent / f"{clip.base}_fwoverlay"))
 
+        self._update_max_bar_hint()
         self.frame_scale.configure(to=max(0, clip.n_frames - 1))
         self.frame_var.set(0)
         self._update_command()
@@ -478,7 +534,8 @@ class FwOverlayGUI(tk.Tk):
             worker = PreviewWorker(clip, int(self.frame_var.get()),
                                    float(self.d0_var.get()),
                                    int(self.smoothing_var.get()),
-                                   self.eye_var.get())
+                                   self.eye_var.get(),
+                                   float(self.max_bar_var.get()))
         except (tk.TclError, ValueError):
             return   # halb eingetippter Zahlenwert im Spinbox-Feld
 
@@ -528,6 +585,7 @@ class FwOverlayGUI(tk.Tk):
         cmd += ["--format", self.format_var.get()]
         try:
             cmd += ["--convergence-px", f"{float(self.d0_var.get()):.2f}"]
+            cmd += ["--max-bar-pct", f"{float(self.max_bar_var.get()):g}"]
             cmd += ["--smoothing", str(int(self.smoothing_var.get()))]
         except (tk.TclError, ValueError):
             return []

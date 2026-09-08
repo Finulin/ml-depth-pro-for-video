@@ -24,6 +24,8 @@ from tqdm import tqdm
 
 from depth_pro.cli.floating_window import (
     _DFW_MAX_FRAC,
+    _DFW_MAX_FRAC_MAX,
+    _DFW_MAX_FRAC_MIN,
     edge_violations_px,
     edge_widths_from_shift,
     find_depth_file,
@@ -117,11 +119,16 @@ class FwWidthTracker:
     fahren kann wie der Renderlauf.
     """
 
-    def __init__(self, scale: DispScale, convergence_px: float, smoothing: int):
-        """Tracker für einen Durchlauf; der Glättungszustand startet bei null."""
+    def __init__(self, scale: DispScale, convergence_px: float, smoothing: int,
+                 max_frac: float = _DFW_MAX_FRAC):
+        """Tracker für einen Durchlauf; der Glättungszustand startet bei null.
+
+        max_frac deckelt die Balkenbreite als Anteil der Bildbreite (Standard 7 %).
+        """
         self.scale = scale
         self.convergence_px = convergence_px
         self.smoothing = max(1, smoothing)
+        self.max_frac = max_frac
         self.smooth_l = 0.0
         self.smooth_r = 0.0
         #: Gedeckelte Rohbreite des letzten Frames, vor der Glättung.
@@ -138,16 +145,31 @@ class FwWidthTracker:
         # Alles vor der Leinwandebene: disp > d0 → positiver Überschuss.
         shift_px = disp_px - self.convergence_px
         self.last_violation = edge_violations_px(shift_px, W)
-        raw_l, raw_r = edge_widths_from_shift(shift_px, W)
+        raw_l, raw_r = edge_widths_from_shift(shift_px, W, self.max_frac)
         self.last_raw = (raw_l, raw_r)
         self.smooth_l = self._smooth(raw_l, self.smooth_l)
         self.smooth_r = self._smooth(raw_r, self.smooth_r)
         return round(self.smooth_l), round(self.smooth_r)
 
-    @staticmethod
-    def max_bar_px(W: int) -> int:
-        """Obergrenze der Balkenbreite in Pixeln (Deckelung aus floating_window.py)."""
-        return int(W * _DFW_MAX_FRAC)
+    def max_bar_px(self, W: int) -> int:
+        """Obergrenze der Balkenbreite in Pixeln für diesen Durchlauf."""
+        return int(W * self.max_frac)
+
+
+def max_frac_from_pct(pct: float) -> float:
+    """--max-bar-pct (Prozent der Bildbreite) → Anteil, auf den erlaubten Bereich geprüft.
+
+    Nach oben begrenzt, weil ein Balken irgendwann mehr Bild kostet als die
+    Randverletzung, die er kaschiert; nach unten, damit die Deckelung nicht
+    unter die Mindestbalkenbreite rutscht und jeden Balken verschluckt.
+    """
+    frac = pct / 100.0
+    if not _DFW_MAX_FRAC_MIN <= frac <= _DFW_MAX_FRAC_MAX:
+        raise ValueError(
+            f"--max-bar-pct {pct} liegt außerhalb von "
+            f"{_DFW_MAX_FRAC_MIN * 100:g}…{_DFW_MAX_FRAC_MAX * 100:g} %."
+        )
+    return frac
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +311,7 @@ def run(args):
     """Overlay-Video(s) rendern."""
     left_path, right_path, depth_path, scale_path = resolve_inputs(args)
     scale = DispScale.load(scale_path)
+    max_frac = max_frac_from_pct(args.max_bar_pct)
 
     W, H = probe_dimensions(str(left_path))
     fps = get_fps(str(left_path), args.fps)
@@ -306,7 +329,8 @@ def run(args):
               f"sind {W}×{H} — Disparität wird mit {W / scale.eye_width:.3f} mitskaliert.")
 
     print(f"📐 Auflösung: {W}×{H} @ {fps} fps | Format: {args.format} | "
-          f"d0: {args.convergence_px:.1f} px | Glättung: {args.smoothing}")
+          f"d0: {args.convergence_px:.1f} px | Glättung: {args.smoothing} | "
+          f"max. Balken: {args.max_bar_pct:g} % = {int(W * max_frac)} px")
 
     depth_source = DepthSource(depth_path)
     n_left = probe_frame_count(str(left_path))
@@ -333,7 +357,7 @@ def run(args):
         writer_l = writer_r = None
         outputs = [out_path]
 
-    tracker = FwWidthTracker(scale, args.convergence_px, args.smoothing)
+    tracker = FwWidthTracker(scale, args.convergence_px, args.smoothing, max_frac)
     max_l = max_r = 0
 
     print("🔄 Verarbeite Frames...")
@@ -359,7 +383,11 @@ def run(args):
             w.stdin.close()
             w.wait()
 
+    cap_px = tracker.max_bar_px(W)
     print(f"📊 Maximale Balkenbreite: links {max_l} px, rechts {max_r} px")
+    if max(max_l, max_r) >= cap_px:
+        print(f"⚠️  Die Deckelung greift ({cap_px} px = {args.max_bar_pct:g} % der Breite) — "
+              f"für stärkere Balken --max-bar-pct erhöhen.")
     if max_l == 0 and max_r == 0:
         print("⚠️  Nirgends ein Balken — d0 liegt vermutlich zu hoch "
               "(alles hinter der Leinwandebene).")
@@ -392,6 +420,13 @@ def build_parser() -> argparse.ArgumentParser:
                              "(Standard: 0.0 = Material ist bereits konvergiert). "
                              "Alles mit disp_px > d0 steht vor der Leinwand. Entspricht "
                              "dem horizontalen Bildversatz (HIT), den du im Schnitt setzt.")
+    parser.add_argument("--max-bar-pct", type=float, default=_DFW_MAX_FRAC * 100,
+                        help=f"Deckelung der Balkenbreite in Prozent der Bildbreite "
+                             f"(Standard: {_DFW_MAX_FRAC * 100:g}). Bei 1920 px je Auge sind "
+                             f"das {int(1920 * _DFW_MAX_FRAC)} px. Material mit kräftiger "
+                             f"Nahparallaxe braucht mehr, sonst bleibt die Randverletzung "
+                             f"trotz Balken stehen. Erlaubt: "
+                             f"{_DFW_MAX_FRAC_MIN * 100:g}…{_DFW_MAX_FRAC_MAX * 100:g}.")
     parser.add_argument("--smoothing", type=int, default=12,
                         help="Glättung in Frames: Balken erscheinen sofort, "
                              "gleiten langsam aus (Standard: 12)")
