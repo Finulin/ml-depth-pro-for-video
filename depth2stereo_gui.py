@@ -105,8 +105,8 @@ def _format_duration(seconds: float) -> str:
 
 INPAINTING_CHOICES = ["geometric", "none", "lama",
                       "row_flow", "row_flow_v3_sym",
-                      "mlbw_l2", "mlbw_l2s", "mlbw_l4", "mlbw_l4s",
-                      "forward_inpaint", "mlbw_inpaint"]
+                      "mlbw_l2", "mlbw_l2s", "mlbw_l4", "mlbw_l4s", "monobw",
+                      "forward_inpaint", "mlbw_inpaint", "monobw_inpaint"]
 FORMAT_CHOICES = ["half-sbs", "full-sbs", "top-bottom", "anaglyph", "lr"]
 ANAGLYPH_CHOICES = ["dubois", "half-color", "color", "gray", "amber-blue", "wimmer"]
 SYNTHETIC_CHOICES = ["both", "right", "left"]
@@ -114,7 +114,10 @@ DEPTH_NEAR_CHOICES = ["white", "black"]
 NORM_MODE_CHOICES = ["global", "none"]
 CONVERGENCE_MODE_CHOICES = ["constant", "sod_v1"]
 
-ML_INPAINT_METHODS = {"forward_inpaint", "mlbw_inpaint"}
+ML_INPAINT_METHODS = {"forward_inpaint", "mlbw_inpaint", "monobw_inpaint"}
+# Methoden, die es bisher nur auf dem nunif-dev-Zweig gibt — für sie wird
+# --nunif-ref dev gesetzt, wenn im Feld "nunif-Ref" nichts anderes steht.
+NUNIF_DEV_METHODS = {"monobw", "monobw_inpaint"}
 
 
 def _terminate_process_tree(proc):
@@ -302,6 +305,15 @@ class Depth2StereoGUI(tk.Tk):
         ttk.Label(stereo, text="(leer = keine Begrenzung)", foreground="gray").grid(
             row=10, column=2, sticky="w", padx=4)
 
+        # nunif-Stand für die ML-Methoden: leer = Klon in ~/.cache/nunif_repo (master),
+        # sonst eigener Worktree ~/.cache/nunif_repo@<Ref>. monobw* setzt "dev" automatisch.
+        self.nunif_ref_var = tk.StringVar(value="")
+        self.nunif_ref_var.trace_add("write", lambda *_: self._update_command())
+        self._row(stereo, 11, "nunif-Ref:", ttk.Entry,
+                  dict(textvariable=self.nunif_ref_var, width=8))
+        ttk.Label(stereo, text="(leer = master; monobw* → dev)", foreground="gray").grid(
+            row=11, column=2, sticky="w", padx=4)
+
         # ── Hole-Filling (nur ML-Inpaint, rechts über Ausgabe-Format) ──
         self.holes_frame = ttk.LabelFrame(right_col, text="Hole-Filling (ML-Inpaint)")
         self.holes_frame.grid(row=0, column=0, sticky="ew")
@@ -326,6 +338,14 @@ class Depth2StereoGUI(tk.Tk):
                   dict(textvariable=self.inpaint_model_var, width=20))
         ttk.Label(self.holes_frame, text="(leer = light_inpaint_v1)",
                   foreground="gray").grid(row=2, column=2, sticky="w", padx=4)
+
+        # Kontext-Frames vor/nach jedem 12-Frame-Inpaint-Block: "3" oder "VOR NACH"
+        self.overlap_var = tk.StringVar(value="")
+        self.overlap_var.trace_add("write", lambda *_: self._update_command())
+        self._row(self.holes_frame, 3, "Overlap-Frames:", ttk.Entry,
+                  dict(textvariable=self.overlap_var, width=8))
+        ttk.Label(self.holes_frame, text="(leer = 3; \"VOR NACH\" möglich)",
+                  foreground="gray").grid(row=3, column=2, sticky="w", padx=4)
 
         # ── Ausgabe-Format (rechts unter Hole-Filling) ──
         fmt_frame = ttk.LabelFrame(right_col, text="Ausgabe-Format")
@@ -534,11 +554,18 @@ class Depth2StereoGUI(tk.Tk):
             cmd += ["--reflect-pad-frac", str(_rp_frac)]
         if self.max_width_var.get().strip():
             cmd += ["--max-width", self.max_width_var.get().strip()]
+        nunif_ref = self.nunif_ref_var.get().strip()
+        if not nunif_ref and self.inpainting_var.get() in NUNIF_DEV_METHODS:
+            nunif_ref = "dev"
+        if nunif_ref:
+            cmd += ["--nunif-ref", nunif_ref]
         if self.inpainting_var.get() in ML_INPAINT_METHODS:
             cmd += ["--inner-dilation", str(self.inner_dilation_var.get())]
             cmd += ["--outer-dilation", str(self.outer_dilation_var.get())]
             if self.inpaint_model_var.get().strip():
                 cmd += ["--inpaint-model", self.inpaint_model_var.get().strip()]
+            if self.overlap_var.get().split():
+                cmd += ["--inpaint-overlap-frames", *self.overlap_var.get().split()]
         if self.floating_window_var.get():
             cmd += ["--floating-window", "--fw-smoothing", str(self.fw_smoothing_var.get())]
             pct = (MAX_BAR_PCT_MAX if self.max_bar_off_var.get()

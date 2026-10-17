@@ -244,58 +244,153 @@ def fill_holes_lama(eye: np.ndarray, mask: np.ndarray) -> np.ndarray:
 #   mlbw_l2         — MLBW L2: 2-Layer Multi-Layer Backward Warp (bis Divergenz 10.0)
 #   mlbw_l4         — MLBW L4: 4-Layer Multi-Layer Backward Warp (bis Divergenz 10.0)
 #   mlbw_l2s/l4s    — kleine Varianten von L2/L4, sparsamer im Speicher
+#   monobw          — heuristischer Backward-Warp OHNE ML-Gewichte (ähnlich row_flow_v3,
+#                     aber schneller); nur auf dem nunif-dev-Zweig
 #
 # Inpaint (Forward-/Backward-Warp + ML-Hole-Fill, temporal über Frame-Queue):
 #   forward_inpaint — Forward-Warp + LightInpaint V1
 #   mlbw_inpaint    — MLBW L2 Backward-Warp + LightInpaint V1
+#   monobw_inpaint  — MonoBW Backward-Warp + LightInpaint V1 (nur nunif-dev)
 #
 # Gewichte werden beim ersten Aufruf automatisch heruntergeladen (~/.cache/nunif/).
 # Das Divergenz-Level (d1/d2/d3) der MLBW-Modelle wählt iw3 selbst anhand --divergence.
 
 _NUNIF_WARP_MODELS = {"row_flow", "row_flow_v3_sym", "mlbw_l2", "mlbw_l2s",
                       "mlbw_l4", "mlbw_l4s"}
-_NUNIF_INPAINT_MODELS = {"forward_inpaint", "mlbw_inpaint"}
-NUNIF_METHODS = _NUNIF_WARP_MODELS | _NUNIF_INPAINT_MODELS
+_NUNIF_MONOBW = "monobw"
+_NUNIF_INPAINT_MODELS = {"forward_inpaint", "mlbw_inpaint", "monobw_inpaint"}
+NUNIF_METHODS = _NUNIF_WARP_MODELS | {_NUNIF_MONOBW} | _NUNIF_INPAINT_MODELS
 
+# Methoden, die es (noch) nur auf dem nunif-dev-Zweig gibt, und das iw3-Modul,
+# an dem man erkennt, ob der gewählte Stand sie kennt.
+_NUNIF_DEV_METHODS = {"monobw": "iw3.monobw_inpaint",
+                      "monobw_inpaint": "iw3.monobw_inpaint"}
 
+_NUNIF_URL = "https://github.com/nagadomi/nunif.git"
 _NUNIF_CACHE = Path.home() / ".cache" / "nunif_repo"
+
+# Gewählter nunif-Stand: None = der Klon selbst (_NUNIF_CACHE), sonst ein Branch/Tag/
+# Commit, der in einem eigenen Worktree daneben liegt (--nunif-ref).
+_nunif_ref: Optional[str] = None
+_nunif_dir: Path = _NUNIF_CACHE
+
+
+def _nunif_worktree_dir(ref: str) -> Path:
+    """Worktree-Verzeichnis für einen nunif-Ref, z. B. ~/.cache/nunif_repo@dev."""
+    return _NUNIF_CACHE.with_name(f"{_NUNIF_CACHE.name}@{ref.replace('/', '_')}")
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Führt git im angegebenen Repo aus und gibt stdout zurück (CalledProcessError bei Fehler)."""
+    out = subprocess.run(["git", "-C", str(repo), *args],
+                         check=True, capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def _git_error(e: Exception) -> str:
+    """Letzte aussagekräftige Zeile einer git-Fehlermeldung."""
+    if isinstance(e, subprocess.CalledProcessError):
+        detail = (e.stderr or e.stdout or "").strip().splitlines()
+        if detail:
+            return detail[-1]
+    return str(e)
 
 
 def _nunif_revision() -> str:
-    """Kurzbeschreibung des geklonten nunif-Stands (Hash + Datum), '?' wenn unbekannt."""
+    """Kurzbeschreibung des verwendeten nunif-Stands (Hash + Datum [+ Ref]), '?' wenn unbekannt."""
     try:
-        out = subprocess.run(
-            ["git", "-C", str(_NUNIF_CACHE), "log", "-1",
-             "--format=%h vom %ad", "--date=short"],
-            capture_output=True, text=True, check=True,
-        )
-        return out.stdout.strip() or "?"
+        rev = _git(_nunif_dir, "log", "-1", "--format=%h vom %ad", "--date=short") or "?"
     except (subprocess.CalledProcessError, OSError):
         return "?"
+    return f"{rev} ({_nunif_ref})" if _nunif_ref else rev
+
+
+def _clone_nunif():
+    """Klont nunif nach _NUNIF_CACHE, falls der Klon fehlt oder unvollständig ist."""
+    if (_NUNIF_CACHE / "nunif" / "__init__.py").exists():
+        return
+    print(f"📦 Klone nunif nach {_NUNIF_CACHE} ...")
+    import shutil
+    if _NUNIF_CACHE.exists():
+        shutil.rmtree(_NUNIF_CACHE)
+    subprocess.run(["git", "clone", "--depth=1", "--quiet", _NUNIF_URL, str(_NUNIF_CACHE)],
+                   check=True)
+
+
+def _resolve_nunif_ref(ref: str) -> str:
+    """Holt ref von origin und gibt den Commit-Hash zurück.
+
+    Ohne Netz wird auf einen bereits lokal bekannten Stand (origin/<ref> oder <ref>)
+    zurückgegriffen. Der Hash statt FETCH_HEAD, weil FETCH_HEAD je Worktree getrennt ist.
+    """
+    try:
+        _git(_NUNIF_CACHE, "fetch", "--quiet", "origin", ref)
+        return _git(_NUNIF_CACHE, "rev-parse", "FETCH_HEAD")
+    except (subprocess.CalledProcessError, OSError) as e:
+        fetch_error = _git_error(e)
+    for candidate in (f"origin/{ref}", ref):
+        try:
+            sha = _git(_NUNIF_CACHE, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+        except subprocess.CalledProcessError:
+            continue
+        print(f"⚠️  nunif-Ref '{ref}' nicht abrufbar ({fetch_error}); "
+              f"nutze lokalen Stand {candidate}.", file=sys.stderr)
+        return sha
+    raise RuntimeError(f"nunif-Ref '{ref}' nicht gefunden ({fetch_error})")
+
+
+def _select_nunif_ref(ref: Optional[str]):
+    """Legt fest, welcher nunif-Stand importiert wird (--nunif-ref).
+
+    Ohne ref bleibt es beim Klon in _NUNIF_CACHE. Mit ref (z. B. 'dev') wird daneben
+    ein git-Worktree _NUNIF_CACHE@<ref> angelegt und nur für diesen Lauf benutzt —
+    der Klon selbst und spätere Läufe ohne --nunif-ref bleiben unberührt. Der
+    Worktree steht auf einem festen Commit; --update-nunif zieht ihn nach.
+    Muss vor dem ersten iw3-Import laufen.
+    """
+    global _nunif_ref, _nunif_dir
+    if not ref:
+        return
+    _nunif_ref = ref
+    _nunif_dir = _nunif_worktree_dir(ref)
+    if (_nunif_dir / "nunif" / "__init__.py").exists():
+        return
+    try:
+        _clone_nunif()
+        sha = _resolve_nunif_ref(ref)
+        print(f"📦 Lege nunif-Worktree für '{ref}' an: {_nunif_dir}")
+        if _nunif_dir.exists():  # Rest eines abgebrochenen Versuchs
+            import shutil
+            shutil.rmtree(_nunif_dir)
+        _git(_NUNIF_CACHE, "worktree", "prune")
+        _git(_NUNIF_CACHE, "worktree", "add", "--quiet", "--detach", str(_nunif_dir), sha)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as e:
+        print(f"❌ nunif-Stand '{ref}' konnte nicht bereitgestellt werden: {_git_error(e)}",
+              file=sys.stderr)
+        sys.exit(1)
 
 
 def _update_nunif():
-    """Aktualisiert den nunif-Klon per git pull.
+    """Aktualisiert den verwendeten nunif-Stand.
 
-    Fehler (kein Netz, divergierter Branch) sind nicht fatal — dann wird mit dem
-    vorhandenen Stand weitergearbeitet.
+    Klon: git pull --ff-only. Worktree (--nunif-ref): ref neu holen und den
+    Worktree auf diesen Commit setzen. Fehler (kein Netz, divergierter Branch) sind
+    nicht fatal — dann wird mit dem vorhandenen Stand weitergearbeitet.
     """
-    if not (_NUNIF_CACHE / ".git").exists():
+    if not (_nunif_dir / ".git").exists():
         return  # noch nicht geklont — _ensure_nunif() holt gleich den frischen Stand
-    print(f"🔄 Aktualisiere nunif in {_NUNIF_CACHE} (aktuell {_nunif_revision()}) ...")
+    print(f"🔄 Aktualisiere nunif in {_nunif_dir} (aktuell {_nunif_revision()}) ...")
     try:
-        subprocess.run(
-            ["git", "-C", str(_NUNIF_CACHE), "pull", "--ff-only", "--quiet"],
-            check=True, capture_output=True, text=True,
-        )
+        if _nunif_ref:
+            _git(_NUNIF_CACHE, "fetch", "--quiet", "origin", _nunif_ref)
+            sha = _git(_NUNIF_CACHE, "rev-parse", "FETCH_HEAD")
+            _git(_nunif_dir, "checkout", "--quiet", "--detach", sha)
+        else:
+            _git(_NUNIF_CACHE, "pull", "--ff-only", "--quiet")
         print(f"   -> jetzt {_nunif_revision()}")
-    except subprocess.CalledProcessError as e:
-        detail = (e.stderr or e.stdout or "").strip().splitlines()
-        print(f"⚠️  nunif-Update fehlgeschlagen ({detail[-1] if detail else e}). "
+    except (subprocess.CalledProcessError, OSError) as e:
+        print(f"⚠️  nunif-Update fehlgeschlagen ({_git_error(e)}). "
               f"Arbeite mit vorhandenem Stand {_nunif_revision()} weiter.", file=sys.stderr)
-    except OSError as e:
-        print(f"⚠️  nunif-Update fehlgeschlagen ({e}). "
-              f"Arbeite mit vorhandenem Stand weiter.", file=sys.stderr)
 
 
 def _ensure_nunif():
@@ -304,12 +399,13 @@ def _ensure_nunif():
     nunif ist KEIN pip-Paket. Das Repo enthält zwei Top-Level-Packages:
       nunif/  → import nunif
       iw3/    → import iw3   (NICHT nunif.iw3)
-    Beide werden durch Hinzufügen des Repo-Roots zu sys.path verfügbar.
+    Beide werden durch Hinzufügen des Repo-Roots zu sys.path verfügbar. Mit
+    --nunif-ref ist das der Worktree aus _select_nunif_ref() statt des Klons.
     """
     import importlib
 
-    if str(_NUNIF_CACHE) not in sys.path:
-        sys.path.insert(0, str(_NUNIF_CACHE))
+    if str(_nunif_dir) not in sys.path:
+        sys.path.insert(0, str(_nunif_dir))
 
     try:
         import nunif  # noqa
@@ -317,19 +413,13 @@ def _ensure_nunif():
         return
     except ImportError:
         pass
+    except Exception as e:  # noqa: BLE001 — z. B. TypeError bei zu altem Python
+        _exit_nunif_load_error("nunif/iw3", e)
 
-    # Klonen wenn noch nicht vorhanden oder unvollständig
-    marker = _NUNIF_CACHE / "nunif" / "__init__.py"
-    if not marker.exists():
-        print(f"📦 Klone nunif nach {_NUNIF_CACHE} ...")
-        import shutil
-        if _NUNIF_CACHE.exists():
-            shutil.rmtree(_NUNIF_CACHE)
-        subprocess.run(
-            ["git", "clone", "--depth=1", "--quiet",
-             "https://github.com/nagadomi/nunif.git", str(_NUNIF_CACHE)],
-            check=True,
-        )
+    # Klonen wenn noch nicht vorhanden oder unvollständig (den Worktree legt
+    # bereits _select_nunif_ref() an)
+    if _nunif_ref is None:
+        _clone_nunif()
 
     # Importcache nach neuem Verzeichnis invalidieren
     importlib.invalidate_caches()
@@ -337,9 +427,20 @@ def _ensure_nunif():
     try:
         import nunif  # noqa
         import iw3    # noqa
-    except ImportError as e:
-        print(f"❌ nunif/iw3 konnte nicht geladen werden: {e}", file=sys.stderr)
-        sys.exit(1)
+    except Exception as e:  # noqa: BLE001
+        _exit_nunif_load_error("nunif/iw3", e)
+
+
+def _exit_nunif_load_error(what: str, e: Exception):
+    """Ladefehler von nunif melden und beenden — mit Hinweis, falls Python zu alt ist."""
+    # nunif-dev setzt Python ≥ 3.12 voraus (AGENTS.md: PEP-604-Unions zur Laufzeit,
+    # typing.Self); unter 3.9 scheitert dort schon "import nunif" mit einem TypeError.
+    hint = ""
+    if sys.version_info < (3, 12):
+        hint = (f"\n   Hinweis: nunif {_nunif_ref or 'master'} — der dev-Zweig braucht "
+                f"Python ≥ 3.12, dieses Env hat {sys.version.split()[0]}.")
+    print(f"❌ {what} ließ sich nicht laden ({type(e).__name__}: {e}).{hint}", file=sys.stderr)
+    sys.exit(1)
 
 
 _nunif_revision_printed = False
@@ -354,16 +455,99 @@ def _check_nunif():
         _nunif_revision_printed = True
 
 
+def _require_nunif_method(method: str):
+    """Bricht früh ab, wenn der gewählte nunif-Stand die Methode nicht kennt."""
+    module = _NUNIF_DEV_METHODS.get(method)
+    if module is None:
+        return
+    _check_nunif()
+    sys.stdout.flush()  # nunif-Stand vor der Fehlermeldung ausgeben
+    import importlib
+    try:
+        importlib.import_module(module)
+    except ModuleNotFoundError as e:
+        if e.name != module:
+            raise
+        print(f"❌ --inpainting {method} gibt es bisher nur auf dem nunif-dev-Zweig; der "
+              f"verwendete Stand {_nunif_revision()} kennt sie nicht.\n"
+              f"   Mit --nunif-ref dev aufrufen.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:  # noqa: BLE001
+        _exit_nunif_load_error(module, e)
+
+
+def _call_supported(fn, *args, **kwargs):
+    """Ruft fn nur mit den Keyword-Argumenten auf, die seine Signatur kennt.
+
+    Die iw3-Stände unterscheiden sich hier: auf master nimmt ForwardInpaintVideo.flush()
+    gar nichts entgegen, auf dev erwarten alle flush() inner/outer_dilation — ohne
+    sie würden die letzten Frames eines Clips undilatiert ausgegeben.
+    """
+    import inspect
+    params = inspect.signature(fn).parameters
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **kwargs)
+
+
+def _monobw_warp_mps(x: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Ersatz für MonoBW.warp auf MPS (iw3/models/monobw.py).
+
+    MonoBW tastet mit grid_sample(padding_mode="border") ab, das MPS nicht kann
+    ("MPS: Unsupported Border padding mode"). iw3s eigener backward_warp() weicht
+    auf MPS deshalb auf "reflection" aus, MonoBW (nunif-dev, Okt. 2026) noch nicht.
+    Mit align_corners=True ist ein auf [-1, 1] geklemmtes Grid exakt "border" —
+    jeder Abtastpunkt liegt dann innerhalb des Bildes, der Padding-Modus greift nie.
+    """
+    if grid.shape[-2:] != x.shape[-2:]:
+        grid = F.interpolate(grid, size=x.shape[-2:], mode="bilinear", align_corners=True)
+    grid = grid.permute(0, 2, 3, 1).to(x.dtype).clamp(-1.0, 1.0)
+    return F.grid_sample(x, grid, mode="bilinear", padding_mode="reflection",
+                         align_corners=True)
+
+
+def _ordered_index_copy_mps(c, src_index, dest_index, index_order, undefined_value=-1):
+    """Ersatz für iw3.forward_warp.ordered_index_copy auf MPS (forward_inpaint).
+
+    Schreibt c[src_index[i]] nach out[dest_index[i]] in der Reihenfolge index_order;
+    bei Kollisionen gewinnt der letzte Eintrag (Vordergrund verdeckt Hintergrund).
+    iw3 master löst das mit index_copy_ im Deterministic-Modus — auf MPS hängt der
+    Lauf damit nach wenigen Frames auf der GPU fest. iw3 dev (563feb51) nimmt
+    scatter_reduce_(amax) auf int64, das MPS ablehnt ("not supported for torch.int64").
+    Hier derselbe Algorithmus wie auf dev, nur mit int32-Positionen (reicht bis 2^31 Pixel).
+    """
+    B, _, H, W = c.shape
+    c = c.permute(0, 2, 3, 1).reshape(-1, c.shape[1])
+    if torch.is_tensor(undefined_value):
+        out = undefined_value.view(1, -1).repeat(c.shape[0], 1)
+    else:
+        out = torch.empty_like(c).fill_(undefined_value)
+    ordered_dest = dest_index[index_order]
+    pos = torch.arange(ordered_dest.numel(), device=c.device, dtype=torch.int32)
+    best_pos = torch.full((out.shape[0],), -1, dtype=torch.int32, device=c.device)
+    best_pos.scatter_reduce_(0, ordered_dest, pos, reduce="amax", include_self=False)
+    valid = best_pos >= 0
+    out[valid] = c[src_index[index_order]][best_pos[valid].long()]
+    return out.view(B, H, W, -1).permute(0, 3, 1, 2)
+
+
 def _load_nunif_stereo_model(method: str, divergence: float, device: torch.device,
-                             inpaint_model: Optional[str] = None):
+                             inpaint_model: Optional[str] = None,
+                             overlap_frames: Optional[list] = None):
     """Lädt das passende nunif-Modell (mit internem Gewichte-Download)."""
     global _nunif_model_cache
-    key = (method, str(device), inpaint_model)
+    key = (method, str(device), inpaint_model, tuple(overlap_frames or ()))
     if key in _nunif_model_cache:
         return _nunif_model_cache[key]
 
     _check_nunif()
     print(f"   Lade {method}-Modell (erste Ausführung lädt Gewichte herunter)...")
+
+    # --inpaint-overlap-frames: Kontext-Frames vor/nach jedem Inpaint-Block. Die
+    # Video-Klassen kennen pre_padding/post_padding auf master und dev gleichermaßen.
+    pad_kw = {}
+    if overlap_frames:
+        pad_kw = {"pre_padding": overlap_frames[0], "post_padding": overlap_frames[-1]}
 
     if method in _NUNIF_WARP_MODELS:
         # iw3s Factory kennt alle Namen aus _NUNIF_WARP_MODELS direkt und wählt bei den
@@ -372,16 +556,31 @@ def _load_nunif_stereo_model(method: str, divergence: float, device: torch.devic
         model = create_stereo_model(method, divergence=divergence, device_id=-1)
         model.delta_output = True
 
+    elif method == _NUNIF_MONOBW:
+        # Keine Gewichte: MonoBW (sbs.monobw) baut das Backward-Warp-Grid direkt aus
+        # der Tiefe (monotone Abbildung per cummax + searchsorted).
+        from iw3.stereo_model_factory import create_stereo_model
+        model = create_stereo_model(method, divergence=divergence, device_id=-1)
+
     elif method == "forward_inpaint":
         # Temporales Video-Inpaint-Modell: verarbeitet 12-Frame-Sequenzen gebündelt
         # und zeitlich konsistent (statt ForwardInpaintImage pro Einzelbild).
         from iw3.forward_inpaint import ForwardInpaintVideo
-        model = ForwardInpaintVideo(name=inpaint_model, device_id=-1)
+        model = ForwardInpaintVideo(name=inpaint_model, device_id=-1, **pad_kw)
+        if device.type == "mps":
+            # warp() schlägt ordered_index_copy zur Laufzeit im Modul nach.
+            import iw3.forward_warp
+            iw3.forward_warp.ordered_index_copy = _ordered_index_copy_mps
 
     elif method == "mlbw_inpaint":
         # Temporales Video-Inpaint-Modell (MLBW Backward-Warp + Video-LightInpaint).
         from iw3.mlbw_inpaint import MLBWInpaintVideo
-        model = MLBWInpaintVideo(name=inpaint_model, device_id=-1)
+        model = MLBWInpaintVideo(name=inpaint_model, device_id=-1, **pad_kw)
+
+    elif method == "monobw_inpaint":
+        # Temporales Video-Inpaint-Modell (MonoBW Backward-Warp + Video-LightInpaint).
+        from iw3.monobw_inpaint import MonoBWInpaintVideo
+        model = MonoBWInpaintVideo(name=inpaint_model, device_id=-1, **pad_kw)
 
     else:
         raise ValueError(f"Unbekannte nunif-Methode: {method}")
@@ -390,6 +589,10 @@ def _load_nunif_stereo_model(method: str, divergence: float, device: torch.devic
     # train() ohne return-Statement, weshalb eval() None zurückgibt.
     model.to(device)
     model.eval()
+
+    monobw = model if method == _NUNIF_MONOBW else getattr(model, "monobw", None)
+    if monobw is not None and device.type == "mps":
+        monobw.warp = _monobw_warp_mps
     _nunif_model_cache[key] = model
     return model
 
@@ -408,15 +611,18 @@ def _limit_width(c: torch.Tensor, d: torch.Tensor, max_width: Optional[int]):
     leitet Warp-Grid und delta_scale aus der Tiefengröße ab und wendet sie aufs RGB
     an. Gerade Kantenlängen wie in iw3s Inpaint-Pfad (forward_inpaint.py).
     """
-    if max_width is None or c.shape[-1] <= max_width:
-        return c, d
+    return _shrink_to_width(c, max_width), _shrink_to_width(d, max_width)
+
+
+def _shrink_to_width(t: torch.Tensor, max_width: Optional[int]) -> torch.Tensor:
+    """Einen BCHW-Tensor auf max_width verkleinern (gerade Kantenlängen)."""
+    if max_width is None or t.shape[-1] <= max_width:
+        return t
     new_w = max_width + (max_width % 2)
-    new_h = int((new_w / c.shape[-1]) * c.shape[-2])
+    new_h = int((new_w / t.shape[-1]) * t.shape[-2])
     new_h += new_h % 2
-    size = (new_h, new_w)
-    c = F.interpolate(c, size=size, mode="bilinear", antialias=True, align_corners=False)
-    d = F.interpolate(d, size=size, mode="bilinear", antialias=True, align_corners=False)
-    return c, d
+    return F.interpolate(t, size=(new_h, new_w), mode="bilinear", antialias=True,
+                         align_corners=False)
 
 
 def _to_uint8(t: torch.Tensor) -> np.ndarray:
@@ -454,6 +660,19 @@ def apply_nunif_stereo(rgb: np.ndarray, depth_norm: np.ndarray, method: str,
                 synthetic_view=synthetic_view,
                 preserve_screen_border=False,
                 enable_amp=False,
+            )
+        elif method == _NUNIF_MONOBW:
+            # MonoBW rechnet das Warp-Grid in Tiefenauflösung und tastet das RGB in
+            # voller Auflösung ab: --max-width verkleinert hier nur die Tiefe, die
+            # Augen bleiben scharf und müssen nicht hochskaliert werden.
+            d = _shrink_to_width(d, max_width)
+            from iw3.backward_warp import apply_divergence_monobw
+            left, right = apply_divergence_monobw(
+                model, c, d,
+                divergence=divergence,
+                convergence=convergence,
+                synthetic_view=synthetic_view,
+                preserve_screen_border=False,
             )
         else:
             # Inpaint-Pipeline: model.infer() erledigt alles
@@ -752,18 +971,21 @@ def run(args):
     # Framezahlen aus ffprobe dienen nur der Fortschrittsanzeige.
     frame_pairs = zip(rgb_frame_stream(video_path, W, H), depth_source.frames())
 
-    if args.inpainting in ("forward_inpaint", "mlbw_inpaint"):
-        # Temporale Video-Inpaint-Modelle (iw3 ForwardInpaintVideo / MLBWInpaintVideo):
-        # infer() liefert erst Ausgaben, wenn die interne 12-Frame-Queue voll ist;
-        # flush() leert den Rest. Reihenfolge == Eingabe, Gesamtzahl bleibt gleich.
+    if args.inpainting in _NUNIF_INPAINT_MODELS:
+        # Temporale Video-Inpaint-Modelle (iw3 ForwardInpaintVideo / MLBWInpaintVideo /
+        # MonoBWInpaintVideo): infer() liefert erst Ausgaben, wenn die interne
+        # 12-Frame-Queue voll ist; flush() leert den Rest. Reihenfolge == Eingabe,
+        # Gesamtzahl bleibt gleich.
         model = _load_nunif_stereo_model(args.inpainting, args.divergence, device,
-                                         args.inpaint_model)
+                                         args.inpaint_model, args.inpaint_overlap_frames)
         from nunif.device import autocast as nunif_autocast
         model.reset()
         use_amp = not args.inpaint_fp32
-        # MLBWInpaintVideo wendet AMP intern an (Parameter enable_amp); ForwardInpaintVideo
-        # nicht (dort steuert der externe autocast-Kontext, und flush() nimmt keine Argumente).
-        amp_kw = {"enable_amp": use_amp} if args.inpainting == "mlbw_inpaint" else {}
+        # Der externe autocast-Kontext steuert AMP für alle Klassen; enable_amp und die
+        # Dilationen gehen zusätzlich an infer()/flush(), soweit der iw3-Stand sie kennt.
+        flush_kw = {"inner_dilation": args.inner_dilation,
+                    "outer_dilation": args.outer_dilation,
+                    "enable_amp": use_amp}
 
         # FW-Breiten pro Eingabeframe puffern; die Inpaint-Modelle geben die Augen
         # verzögert, aber in Eingabereihenfolge aus → FIFO pro emittiertem Frame.
@@ -781,19 +1003,19 @@ def run(args):
             fw_queue.append(fw_raw)
             c, d = _to_tensor(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB), depth_norm, device)
             with torch.inference_mode(), nunif_autocast(device=str(device), enabled=use_amp):
-                left, right = model.infer(
+                left, right = _call_supported(
+                    model.infer,
                     c, d,
                     divergence=args.divergence, convergence=convergence,
                     synthetic_view=args.synthetic_view,
-                    inner_dilation=args.inner_dilation, outer_dilation=args.outer_dilation,
                     max_width=args.max_width,
-                    **amp_kw,
+                    **flush_kw,
                 )
             if left is not None:
                 _emit(left, right, pad_h, pad_w)
 
         with torch.inference_mode(), nunif_autocast(device=str(device), enabled=use_amp):
-            left, right = model.flush(**amp_kw)
+            left, right = _call_supported(model.flush, **flush_kw)
         if left is not None:
             _emit(left, right, pad_h, pad_w)
     else:
@@ -867,7 +1089,8 @@ def main():
     parser.add_argument("--inpainting", type=str,
                         choices=["none", "geometric", "lama",
                                  "row_flow", "row_flow_v3_sym", "mlbw_l2", "mlbw_l2s",
-                                 "mlbw_l4", "mlbw_l4s", "forward_inpaint", "mlbw_inpaint"],
+                                 "mlbw_l4", "mlbw_l4s", "monobw",
+                                 "forward_inpaint", "mlbw_inpaint", "monobw_inpaint"],
                         default="geometric",
                         help=(
                             "Stereo-Methode / Hole-Filling:\n"
@@ -880,8 +1103,13 @@ def main():
                             "  mlbw_l2s        kleines MLBW-L2 (weniger Speicher)\n"
                             "  mlbw_l4         nunif MLBW-L4 Multi-Layer Backward-Warp\n"
                             "  mlbw_l4s        kleines MLBW-L4 (weniger Speicher)\n"
+                            "  monobw          heuristischer Backward-Warp ohne ML-Gewichte,\n"
+                            "                  ähnlich row_flow, aber schneller (nunif-dev)\n"
                             "  forward_inpaint Forward-Warp + nunif LightInpaint V1\n"
                             "  mlbw_inpaint    MLBW Backward-Warp + nunif LightInpaint V1\n"
+                            "  monobw_inpaint  MonoBW Backward-Warp + nunif LightInpaint V1\n"
+                            "                  (nunif-dev)\n"
+                            "  monobw/monobw_inpaint brauchen --nunif-ref dev.\n"
                             "  Die MLBW-Modelle sind bis Divergenz 10.0 trainiert (row_flow bis 5.0);\n"
                             "    das Level d1/d2/d3 wählt iw3 anhand --divergence selbst.\n"
                             "  ML-Methoden: nunif wird beim ersten Aufruf automatisch nach\n"
@@ -892,11 +1120,25 @@ def main():
                              "light_inpaint_v1). Modelle werden in\n"
                              "~/.cache/nunif_repo/iw3/inpaint_models.yml definiert;\n"
                              "Vorlage: inpaint_models.yml.sample im selben Verzeichnis.\n"
-                             "Nur wirksam bei forward_inpaint / mlbw_inpaint.")
+                             "Nur wirksam bei forward_inpaint / mlbw_inpaint / monobw_inpaint.")
+    parser.add_argument("--inpaint-overlap-frames", type=int, nargs="+", default=None,
+                        metavar="N",
+                        help="Kontext-Frames der Video-Inpaint-Modelle: ein Wert gilt vor\n"
+                             "und nach jedem 12-Frame-Block, zwei Werte getrennt (VOR NACH).\n"
+                             "Mehr Überlappung = ruhigeres Inpainting, aber langsamer\n"
+                             "(Standard: 3 = iw3-Standard; VOR + NACH höchstens 11).\n"
+                             "Nur wirksam bei forward_inpaint / mlbw_inpaint / monobw_inpaint.")
     parser.add_argument("--update-nunif", action="store_true",
-                        help="Vor dem Lauf 'git pull' im nunif-Klon ausführen\n"
-                             "(~/.cache/nunif_repo). Schlägt das fehl, wird mit dem\n"
-                             "vorhandenen Stand weitergearbeitet.")
+                        help="Vor dem Lauf den nunif-Stand aktualisieren: 'git pull' im\n"
+                             "Klon (~/.cache/nunif_repo) bzw. mit --nunif-ref den Ref neu\n"
+                             "holen. Schlägt das fehl, wird mit dem vorhandenen Stand\n"
+                             "weitergearbeitet.")
+    parser.add_argument("--nunif-ref", type=str, default=None, metavar="REF",
+                        help="nunif-Branch, -Tag oder -Commit für diesen Lauf (z. B. dev).\n"
+                             "Wird als eigener git-Worktree ~/.cache/nunif_repo@REF\n"
+                             "angelegt; der Klon selbst und Läufe ohne diese Option\n"
+                             "bleiben unverändert. Der dev-Zweig ist unveröffentlicht und\n"
+                             "kann instabil sein. Standard: der Klon (master).")
     parser.add_argument("--synthetic-view", type=str,
                         choices=["both", "left", "right"], default="both",
                         help="Welches Auge synthetisiert wird:\n"
@@ -933,21 +1175,24 @@ def main():
                         help="Maximale Breite für ML-Inferenz in Pixeln. Frames werden vor der "
                              "Verarbeitung skaliert und danach zurückskaliert. Senkt Speicher- "
                              "und Rechenaufwand deutlich (z.B. --max-width 960). "
-                             "Wirkt bei allen ML-Methoden (row_flow*, mlbw_*, forward_inpaint, "
-                             "mlbw_inpaint); die klassischen Methoden (none, geometric, lama) "
-                             "rechnen immer in voller Auflösung.")
+                             "Wirkt bei allen ML-Methoden (row_flow*, mlbw_*, monobw*, "
+                             "forward_inpaint); bei monobw wird nur die Tiefe verkleinert, das "
+                             "RGB bleibt in voller Auflösung. Die klassischen Methoden (none, "
+                             "geometric, lama) rechnen immer in voller Auflösung.")
     parser.add_argument("--edge-dilation", type=int, default=0,
                         help="Tiefenkanten-Dilation in Pixeln vor dem Stereo-Warp (Standard: 0 = aus). "
                              "Bläht Vordergrundbereiche in Hintergrundkanten hinein und reduziert "
                              "Säume im Stereobild. Empfohlen: 2–8 Pixel.")
     parser.add_argument("--inner-dilation", type=int, default=0,
                         help="Hole-Maske VOR dem Inpainting aufblähen in Pixeln (Standard: 0). "
-                             "Nur wirksam bei ML-Methoden (forward_inpaint, mlbw_inpaint).")
+                             "Nur wirksam bei ML-Inpaint (forward_inpaint, mlbw_inpaint, "
+                             "monobw_inpaint).")
     parser.add_argument("--outer-dilation", type=int, default=0,
                         help="Hole-Maske NACH dem Inpainting aufblähen in Pixeln (Standard: 0). "
-                             "Nur wirksam bei ML-Methoden (forward_inpaint, mlbw_inpaint).")
+                             "Nur wirksam bei ML-Inpaint (forward_inpaint, mlbw_inpaint, "
+                             "monobw_inpaint).")
     parser.add_argument("--inpaint-fp32", action="store_true",
-                        help="forward_inpaint/mlbw_inpaint in FP32 statt AMP/FP16 rechnen (langsamer, "
+                        help="forward_inpaint/mlbw_inpaint/monobw_inpaint in FP32 statt AMP/FP16 rechnen (langsamer, "
                              "bit-genau). Standard: AMP/FP16 (iw3-Standardverhalten).")
     parser.add_argument("--reflect-pad", action="store_true",
                         help="Bildränder vor dem Warp spiegeln (reduziert Randartefakte beim "
@@ -979,8 +1224,18 @@ def main():
                              "erscheinen sofort, gleiten langsam aus (Standard: 12). Nur wirksam "
                              "mit --floating-window.")
     args = parser.parse_args()
+    if args.inpaint_overlap_frames is not None:
+        ov = args.inpaint_overlap_frames
+        # Pro Block müssen mindestens 1 neues Frame übrig bleiben (12 - VOR - NACH).
+        if len(ov) > 2 or min(ov) < 0 or ov[0] + ov[-1] > 11:
+            print("❌ --inpaint-overlap-frames erwartet 1 oder 2 Werte ≥ 0 mit "
+                  "VOR + NACH ≤ 11.", file=sys.stderr)
+            sys.exit(1)
+    # Vor jedem iw3-Import: bestimmt, aus welchem Verzeichnis nunif/iw3 geladen werden.
+    _select_nunif_ref(args.nunif_ref)
     if args.update_nunif:
         _update_nunif()
+    _require_nunif_method(args.inpainting)
     if args.inpaint_model:
         # Früh prüfen — sonst schlägt der Modellaufbau erst nach dem Dekodieren
         # des kompletten Videos fehl.
