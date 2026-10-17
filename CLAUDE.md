@@ -10,7 +10,10 @@ This is a fork of Apple's Depth Pro that adds a full **video → depth → stere
 # The conda env used by all shell scripts is named "depth-pro-for-video"
 conda create -n depth-pro-for-video python=3.12
 conda activate depth-pro-for-video
+pip install torch torchvision
 pip install -e .
+# optional: LaMa inpainting + linter (0.1.2 of simple-lama would downgrade Pillow to 9.5)
+pip install "simple-lama-inpainting==0.1.0" "pillow>=11" "pillow_heif>=1.1" ruff
 
 # Download pre-trained model weights (~1.9 GB) into checkpoints/
 source get_pretrained_models.sh
@@ -18,7 +21,7 @@ source get_pretrained_models.sh
 
 The shell scripts (`video2depth.sh`, `depth2stereo.sh`, `floating_window.sh`) run `conda activate depth-pro-for-video` themselves, so the env name matters. ML stereo methods additionally clone [nunif](https://github.com/nagadomi/nunif) into `~/.cache/nunif_repo` on first use (~400 MB, automatic).
 
-**Python version trap:** the existing `depth-pro-for-video` env is actually **Python 3.9.25** (torch 2.8), not 3.12. nunif master still imports there, but the nunif **dev** branch requires Python ≥ 3.12 (PEP-604 unions evaluated at runtime, `typing.Self`) — `import nunif` fails with a `TypeError`, so `--nunif-ref dev` and the `monobw*` methods only work from a ≥ 3.12 env. `_exit_nunif_load_error()` says so explicitly. Everything dev-related was verified with the `ada3` env (Python 3.12, torch 2.10) plus `PYTHONPATH=src`, bypassing `depth_pro/__init__` (that env lacks timm).
+**Python version:** the env must be **Python ≥ 3.12**. nunif master would still import on 3.9, but the nunif **dev** branch evaluates PEP-604 unions at runtime and uses `typing.Self` — on 3.9 `import nunif` fails with a `TypeError`, so `--nunif-ref dev` and the `monobw*` methods break (`_exit_nunif_load_error()` says so). Since 2026-10-17 `depth-pro-for-video` is Python 3.12.15 / torch 2.14.1 (MPS); the previous 3.9.25 / torch 2.8 env is kept as `depth-pro-for-video-py39`. Verified in the new env on the example clip: `depth-pro-run` on an image, `depth2stereo` with row_flow, mlbw_inpaint, forward_inpaint and `monobw_inpaint --nunif-ref dev`, the last also through `depth2stereo.sh`.
 
 ## Common Commands
 

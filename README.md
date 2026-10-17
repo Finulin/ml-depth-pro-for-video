@@ -4,11 +4,17 @@
 
 ```bash
 # Virtuelle Umgebung erstellen (miniconda empfohlen)
-conda create -n depth-pro-for-video -y python=3.9
+# Python ≥ 3.12 ist nötig für den nunif-dev-Zweig (--nunif-ref dev, monobw*)
+conda create -n depth-pro-for-video -y python=3.12
 conda activate depth-pro-for-video
 
-# Paket installieren
+# Paket installieren (torch mit MPS kommt per pip)
+pip install torch torchvision
 pip install -e .
+
+# Optional: LaMa-Inpainting (--inpainting lama) und Linter.
+# simple-lama-inpainting 0.1.0, weil 0.1.2 Pillow auf 9.5 zurückstuft
+pip install "simple-lama-inpainting==0.1.0" "pillow>=11" "pillow_heif>=1.1" ruff
 
 # Vortrainierte Modelle herunterladen
 source get_pretrained_models.sh
