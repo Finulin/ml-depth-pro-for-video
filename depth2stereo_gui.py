@@ -115,6 +115,9 @@ NORM_MODE_CHOICES = ["global", "none"]
 CONVERGENCE_MODE_CHOICES = ["constant", "sod_v1"]
 
 ML_INPAINT_METHODS = {"forward_inpaint", "mlbw_inpaint", "monobw_inpaint"}
+# Overlap-Frames der Video-Inpaint-Modelle; 3 ist iw3s Standard (kein Flag nötig)
+OVERLAP_CHOICES = ["0", "1", "2", "3", "4", "5"]
+OVERLAP_DEFAULT = 3
 # Methoden, die es bisher nur auf dem nunif-dev-Zweig gibt — für sie wird
 # --nunif-ref dev gesetzt, wenn im Feld "nunif-Ref" nichts anderes steht.
 NUNIF_DEV_METHODS = {"monobw", "monobw_inpaint"}
@@ -339,12 +342,15 @@ class Depth2StereoGUI(tk.Tk):
         ttk.Label(self.holes_frame, text="(leer = light_inpaint_v1)",
                   foreground="gray").grid(row=2, column=2, sticky="w", padx=4)
 
-        # Kontext-Frames vor/nach jedem 12-Frame-Inpaint-Block: "3" oder "VOR NACH"
-        self.overlap_var = tk.StringVar(value="")
+        # Kontext-Frames vor/nach jedem 12-Frame-Inpaint-Block (symmetrisch; 5 ist das
+        # Maximum, weil pro Block 12 - 2·N ≥ 1 neue Frames übrig bleiben müssen).
+        # Asymmetrische Werte "VOR NACH" gibt es nur auf der Kommandozeile.
+        self.overlap_var = tk.StringVar(value=str(OVERLAP_DEFAULT))
         self.overlap_var.trace_add("write", lambda *_: self._update_command())
-        self._row(self.holes_frame, 3, "Overlap-Frames:", ttk.Entry,
-                  dict(textvariable=self.overlap_var, width=8))
-        ttk.Label(self.holes_frame, text="(leer = 3; \"VOR NACH\" möglich)",
+        self._row(self.holes_frame, 3, "Overlap-Frames:", ttk.Combobox,
+                  dict(textvariable=self.overlap_var, values=OVERLAP_CHOICES,
+                       state="readonly", width=4))
+        ttk.Label(self.holes_frame, text="(Standard 3; mehr = ruhiger, aber langsamer)",
                   foreground="gray").grid(row=3, column=2, sticky="w", padx=4)
 
         # ── Ausgabe-Format (rechts unter Hole-Filling) ──
@@ -505,8 +511,10 @@ class Depth2StereoGUI(tk.Tk):
     def _on_inpainting_change(self):
         is_ml_inpaint = self.inpainting_var.get() in ML_INPAINT_METHODS
         for child in self.holes_frame.winfo_children():
+            # Comboboxen zurück auf readonly, sonst wären sie nach dem Aktivieren editierbar
+            enabled = "readonly" if isinstance(child, ttk.Combobox) else "normal"
             try:
-                child.configure(state="normal" if is_ml_inpaint else "disabled")
+                child.configure(state=enabled if is_ml_inpaint else "disabled")
             except tk.TclError:
                 pass
 
@@ -564,8 +572,8 @@ class Depth2StereoGUI(tk.Tk):
             cmd += ["--outer-dilation", str(self.outer_dilation_var.get())]
             if self.inpaint_model_var.get().strip():
                 cmd += ["--inpaint-model", self.inpaint_model_var.get().strip()]
-            if self.overlap_var.get().split():
-                cmd += ["--inpaint-overlap-frames", *self.overlap_var.get().split()]
+            if self.overlap_var.get() != str(OVERLAP_DEFAULT):
+                cmd += ["--inpaint-overlap-frames", self.overlap_var.get()]
         if self.floating_window_var.get():
             cmd += ["--floating-window", "--fw-smoothing", str(self.fw_smoothing_var.get())]
             pct = (MAX_BAR_PCT_MAX if self.max_bar_off_var.get()
