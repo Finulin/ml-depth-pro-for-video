@@ -121,6 +121,8 @@ OVERLAP_DEFAULT = 3
 # Methoden, die es bisher nur auf dem nunif-dev-Zweig gibt — für sie wird
 # --nunif-ref dev gesetzt, wenn im Feld "nunif-Ref" nichts anderes steht.
 NUNIF_DEV_METHODS = {"monobw", "monobw_inpaint"}
+# Hinweis, wenn ein Zahlenfeld gerade leer ist oder keine Zahl enthält
+INVALID_NUMBER_HINT = "Zahlenfeld leer oder ungültig (Dezimalpunkt statt Komma verwenden)"
 
 
 def _terminate_process_tree(proc):
@@ -582,9 +584,15 @@ class Depth2StereoGUI(tk.Tk):
         return cmd
 
     def _update_command(self):
-        cmd = self._build_command()
+        # Beim Tippen ist ein Spinbox-Feld zwischendurch leer; IntVar/DoubleVar.get()
+        # wirft dann TclError. In der Vorschau ist das normal, kein Fehler.
+        try:
+            cmd, hint = self._build_command(), ""
+        except tk.TclError:
+            cmd, hint = [], f"({INVALID_NUMBER_HINT})"
         self.cmd_text.configure(state="normal")
         self.cmd_text.delete("1.0", "end")
+        self.cmd_text.insert("end", hint)
         if cmd:
             self.cmd_text.insert("end", " ".join(
                 f'"{c}"' if " " in c else c for c in cmd
@@ -803,7 +811,11 @@ class Depth2StereoGUI(tk.Tk):
             )
 
     def _run(self):
-        cmd = self._build_command()
+        try:
+            cmd = self._build_command()
+        except tk.TclError:
+            self._append_output(f"❌ {INVALID_NUMBER_HINT}.\n")
+            return
         if not cmd:
             label = "Verzeichnis" if self.batch_mode.get() else "Videodatei"
             self._append_output(f"❌ Kein {label} ausgewählt.\n")
