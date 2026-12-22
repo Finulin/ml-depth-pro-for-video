@@ -18,6 +18,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
+from gui_settings import SETTINGS_DIR, bind_quit, load_settings, save_settings
+
 FORMAT_CHOICES = ["lr", "half-sbs", "full-sbs", "top-bottom"]
 PREVIEW_MAX_W = 640          # Anzeigebreite der Vorschau in Pixeln
 PREVIEW_MAX_H = 400          # Anzeigehöhe — begrenzt auch Hochformat-Clips
@@ -67,6 +69,18 @@ try:
     PREVIEW_IMPORT_ERROR = None
 except ImportError as exc:                                  # pragma: no cover
     PREVIEW_IMPORT_ERROR = exc
+
+# Zuletzt eingestellte Parameter (ohne Clip, Ausgabe-Prefix und Frame); löschen = Standardwerte
+SETTINGS_FILE = SETTINGS_DIR / "fw_overlay_gui.json"
+# Gespeicherte Parameter: Attributname -> erlaubte Werte (siehe gui_settings.py)
+SETTINGS = {
+    "d0_var": (-200.0, 500.0),
+    "max_bar_var": (MAX_BAR_PCT_MIN, MAX_BAR_PCT_MAX),
+    "max_bar_off_var": bool,
+    "smoothing_var": (1, 120),
+    "format_var": FORMAT_CHOICES,
+    "eye_var": ["L", "R"],
+}
 
 
 def _find_binary() -> str:
@@ -260,6 +274,8 @@ class FwOverlayGUI(tk.Tk):
         self._preview_photo = None
         self._reset_progress()
         self._build_ui()
+        load_settings(self, SETTINGS_FILE, SETTINGS)
+        bind_quit(self, self._on_close)
         self._update_command()
         self._update_max_bar_hint()
 
@@ -670,7 +686,12 @@ class FwOverlayGUI(tk.Tk):
         if not self._parse_progress(line):
             self._append_log(line)
 
-    # ── Ausführen ────────────────────────────────────────────────────────────
+    # ── Beenden und Ausführen ────────────────────────────────────────────────
+
+    def _on_close(self):
+        """Parameter sichern und Fenster schließen."""
+        save_settings(self, SETTINGS_FILE, SETTINGS)
+        self.destroy()
 
     def _run(self):
         cmd = self._build_command()
@@ -681,6 +702,7 @@ class FwOverlayGUI(tk.Tk):
             self._append_log("❌ Rechtes Auge, Tiefenkarte oder Disparitäts-Skala fehlt.\n")
             return
 
+        save_settings(self, SETTINGS_FILE, SETTINGS)
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")

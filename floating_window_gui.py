@@ -9,8 +9,22 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
+from gui_settings import SETTINGS_DIR, bind_quit, load_settings, save_settings
+
 ANAGLYPH_CHOICES = ["dubois", "half-color", "color", "gray", "amber-blue", "wimmer"]
 DEPTH_NEAR_CHOICES = ["white", "black"]
+
+# Zuletzt eingestellte Parameter (ohne Videopfad); löschen = Standardwerte
+SETTINGS_FILE = SETTINGS_DIR / "floating_window_gui.json"
+# Gespeicherte Parameter: Attributname -> erlaubte Werte (siehe gui_settings.py)
+SETTINGS = {
+    "divergence_var": (0.5, 8.0),
+    "convergence_var": (0.0, 1.0),
+    "smoothing_var": (1, 120),
+    "depth_near_var": DEPTH_NEAR_CHOICES,
+    "format_var": ["anaglyph", "lr"],
+    "anaglyph_var": ANAGLYPH_CHOICES,
+}
 
 
 def _find_binary() -> str:
@@ -78,7 +92,9 @@ class FloatingWindowGUI(tk.Tk):
         self._right_path = None
         self._depth_path = None
         self._build_ui()
+        load_settings(self, SETTINGS_FILE, SETTINGS)
         self._on_format_change()
+        bind_quit(self, self._on_close)
 
     # ── UI aufbauen ──────────────────────────────────────────────────────────
 
@@ -300,6 +316,10 @@ class FloatingWindowGUI(tk.Tk):
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
+    def _on_close(self):
+        save_settings(self, SETTINGS_FILE, SETTINGS)
+        self.destroy()
+
     def _run(self):
         try:
             cmd = self._build_command()
@@ -313,6 +333,7 @@ class FloatingWindowGUI(tk.Tk):
             self._append_log("❌ Linkes oder rechtes Auge nicht gefunden.\n")
             return
 
+        save_settings(self, SETTINGS_FILE, SETTINGS)
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")

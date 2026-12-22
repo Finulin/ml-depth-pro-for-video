@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Einfache tkinter-Oberfläche für depth2stereo.sh"""
 
-import json
 import os
 import re
 import signal
@@ -13,10 +12,12 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
+from gui_settings import SETTINGS_DIR, bind_quit, load_settings, save_settings
+
 SCRIPT = Path(__file__).parent / "depth2stereo.sh"
 
 # Zuletzt eingestellte Parameter (ohne Video-/Tiefenpfad); löschen = Standardwerte
-SETTINGS_FILE = Path.home() / ".config" / "depth-pro-for-video" / "depth2stereo_gui.json"
+SETTINGS_FILE = SETTINGS_DIR / "depth2stereo_gui.json"
 
 # Deckelung der Floating-Window-Balkenbreite in Prozent der Bildbreite.
 # Die Werte gehören zu floating_window.py; diese GUI baut aber nur eine
@@ -130,9 +131,7 @@ INVALID_NUMBER_HINT = "Zahlenfeld leer oder ungültig (Dezimalpunkt statt Komma 
 REFLECT_PAD_CHOICES = ["0", "0.03125", "0.0625", "0.09375", "0.125",
                        "0.15625", "0.1875", "0.21875", "0.25"]
 
-# Gespeicherte Parameter: Attributname -> erlaubte Werte. Liste = Auswahl,
-# Tupel = Zahlenbereich (min, max), bool/str = beliebiger Wert dieses Typs.
-# Was beim Laden nicht passt (z. B. eine entfernte Methode), bleibt auf Standard.
+# Gespeicherte Parameter: Attributname -> erlaubte Werte (siehe gui_settings.py)
 SETTINGS = {
     "batch_mode": bool,
     "depth_near_var": DEPTH_NEAR_CHOICES,
@@ -158,16 +157,6 @@ SETTINGS = {
     "max_bar_var": (MAX_BAR_PCT_MIN, MAX_BAR_PCT_MAX),
     "max_bar_off_var": bool,
 }
-
-
-def _setting_valid(value, allowed):
-    """Prüft einen geladenen Wert gegen seinen Eintrag in SETTINGS."""
-    if isinstance(allowed, list):
-        return value in allowed
-    if isinstance(allowed, tuple):
-        return (isinstance(value, (int, float)) and not isinstance(value, bool)
-                and allowed[0] <= value <= allowed[1])
-    return isinstance(value, allowed)
 
 
 def _terminate_process_tree(proc):
@@ -205,7 +194,7 @@ class Depth2StereoGUI(tk.Tk):
         self.proc = None
         self._cancelled = False
         self._build_ui()
-        self._load_settings()
+        load_settings(self, SETTINGS_FILE, SETTINGS)
         self._on_format_change()
         self._on_inpainting_change()
         self._on_convergence_mode_change()
@@ -224,14 +213,7 @@ class Depth2StereoGUI(tk.Tk):
         height = min(self.winfo_reqheight(), self.winfo_screenheight() - 120)
         self.geometry(f"{width}x{height}")
         self.resizable(False, True)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        if self.tk.call("tk", "windowingsystem") == "aqua":
-            # Cmd+Q beendet Tk sonst direkt, an _on_close vorbei.
-            self.createcommand("tk::mac::Quit", self._on_close)
-        # Strg+C im Terminal: Tk bringt auf macOS einen eigenen Handler mit, der den
-        # Prozess sofort beendet. Erst nach dem Tk-Start ersetzbar.
-        signal.signal(signal.SIGINT, lambda *_: self._on_close())
-        self._poll_signals()
+        bind_quit(self, self._on_close)
 
     # ── UI aufbauen ──────────────────────────────────────────────────────────
 
@@ -508,40 +490,6 @@ class Depth2StereoGUI(tk.Tk):
         self.output_text.configure(yscrollcommand=scrollbar.set)
         self.output_text.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=4)
         scrollbar.grid(row=0, column=1, sticky="ns", pady=4, padx=(0, 4))
-
-    def _poll_signals(self):
-        """Hält die Ereignisschleife wach, damit Python Signale zeitnah zustellt."""
-        self.after(300, self._poll_signals)
-
-    # ── Einstellungen merken ─────────────────────────────────────────────────
-
-    def _load_settings(self):
-        """Parameter der letzten Sitzung übernehmen; Unbrauchbares bleibt auf Standard."""
-        try:
-            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):       # noch keine Datei oder beschädigt
-            return
-        if not isinstance(data, dict):
-            return
-        for name, allowed in SETTINGS.items():
-            if name in data and _setting_valid(data[name], allowed):
-                getattr(self, name).set(data[name])
-
-    def _save_settings(self):
-        data = {}
-        for name in SETTINGS:
-            try:
-                data[name] = getattr(self, name).get()
-            except tk.TclError:
-                pass                        # leeres Zahlenfeld → nächstes Mal Standard
-        try:
-            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            # Erst daneben schreiben, dann ersetzen: ein Abbruch lässt die alte Datei heil.
-            tmp = SETTINGS_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(SETTINGS_FILE)
-        except OSError as e:
-            print(f"Einstellungen nicht gespeichert: {e}", file=sys.stderr)
 
     # ── Hilfsmethoden ────────────────────────────────────────────────────────
 
@@ -907,7 +855,7 @@ class Depth2StereoGUI(tk.Tk):
             self._append_output(f"❌ Kein {label} ausgewählt.\n")
             return
 
-        self._save_settings()
+        save_settings(self, SETTINGS_FILE, SETTINGS)
         self._cancelled = False
         self.run_btn.configure(state="disabled")
         self.output_text.configure(state="normal")
@@ -967,7 +915,7 @@ class Depth2StereoGUI(tk.Tk):
         threading.Thread(target=_terminate_process_tree, args=(proc,), daemon=True).start()
 
     def _on_close(self):
-        self._save_settings()
+        save_settings(self, SETTINGS_FILE, SETTINGS)
         proc = self.proc
         if proc is not None and proc.poll() is None:
             self._cancelled = True
