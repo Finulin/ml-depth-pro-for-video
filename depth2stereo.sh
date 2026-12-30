@@ -53,7 +53,7 @@ OPTIONEN:
                     Nur wirksam mit --convergence-mode sod_v1.
   --inpainting MODE Stereo-Methode / Hole-Filling:
                     'geometric'      : Direktionales Auffüllen + morphologisches Closing (Standard)
-                    'lama'           : LaMa ML-Inpainting (pip install simple-lama-inpainting)
+                    'lama'           : LaMa ML-Inpainting (pip install simple-lama-inpainting==0.1.0)
                     'none'           : Kein Auffüllen (Forward-Warp)
                     'row_flow'       : nunif RowFlowV3 ML-Backward-Warp (kein Ghosting)
                     'row_flow_v3_sym': symmetrischer RowFlowV3, ca. 2x schneller

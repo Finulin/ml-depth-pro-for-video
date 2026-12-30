@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import os
 import subprocess
 import sys
 from collections import deque
@@ -211,25 +212,47 @@ def fill_holes_geometric(eye: np.ndarray, mask: np.ndarray, direction: str) -> n
     return result
 
 
-def fill_holes_lama(eye: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def _load_lama(device: torch.device):
+    """Lädt big-lama (TorchScript) auf das gewünschte Gerät.
+
+    Bewusst nicht über SimpleLama(): die Gewichte sind mit CUDA-Tensoren gespeichert,
+    und das Paket ruft torch.jit.load() ohne map_location auf — auf Rechnern ohne CUDA
+    bricht das mit "Could not run 'aten::empty_strided' ... 'CUDA' backend" ab.
+    """
     try:
-        from simple_lama_inpainting import SimpleLama
+        from simple_lama_inpainting.models.model import LAMA_MODEL_URL
+        from simple_lama_inpainting.utils import download_model
     except ImportError:
-        print("❌ simple-lama-inpainting nicht installiert: pip install simple-lama-inpainting",
+        print('❌ simple-lama-inpainting nicht installiert: '
+              'pip install "simple-lama-inpainting==0.1.0" "pillow>=11"',
               file=sys.stderr)
         sys.exit(1)
 
-    if not hasattr(fill_holes_lama, "_model"):
-        fill_holes_lama._model = SimpleLama()
+    model_path = os.environ.get("LAMA_MODEL") or download_model(LAMA_MODEL_URL)
+    return torch.jit.load(model_path, map_location=device).eval()
 
+
+def fill_holes_lama(eye: np.ndarray, mask: np.ndarray) -> np.ndarray:
     if not mask.any():
         return eye
 
-    from PIL import Image
-    eye_pil = Image.fromarray(cv2.cvtColor(eye, cv2.COLOR_BGR2RGB))
-    mask_pil = Image.fromarray((mask * 255).astype(np.uint8))
-    result_pil = fill_holes_lama._model(eye_pil, mask_pil)
-    return cv2.cvtColor(np.array(result_pil), cv2.COLOR_RGB2BGR)
+    if not hasattr(fill_holes_lama, "_model"):
+        fill_holes_lama._device = get_torch_device()
+        fill_holes_lama._model = _load_lama(fill_holes_lama._device)
+
+    from simple_lama_inpainting.utils import prepare_img_and_mask
+
+    H, W = mask.shape
+    image_t, mask_t = prepare_img_and_mask(
+        cv2.cvtColor(eye, cv2.COLOR_BGR2RGB), mask.astype(np.uint8) * 255,
+        fill_holes_lama._device,
+    )
+    with torch.inference_mode():
+        result = fill_holes_lama._model(image_t, mask_t)[0]
+    # prepare_img_and_mask polstert rechts/unten auf Vielfache von 8 → zurückschneiden
+    result = result[:, :H, :W].permute(1, 2, 0).cpu().numpy()
+    result = np.clip(result * 255, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(result, cv2.COLOR_RGB2BGR)
 
 
 # ---------------------------------------------------------------------------
@@ -1096,7 +1119,7 @@ def main():
                             "Stereo-Methode / Hole-Filling:\n"
                             "  none            Kein Auffüllen (Forward-Warp)\n"
                             "  geometric       Direktionales Auffüllen (Standard)\n"
-                            "  lama            LaMa ML-Inpainting (pip install simple-lama-inpainting)\n"
+                            "  lama            LaMa ML-Inpainting (pip install simple-lama-inpainting==0.1.0)\n"
                             "  row_flow        nunif RowFlowV3 ML-Backward-Warp (kein Ghosting)\n"
                             "  row_flow_v3_sym symmetrischer RowFlowV3, ca. 2x schneller\n"
                             "  mlbw_l2         nunif MLBW-L2 Multi-Layer Backward-Warp\n"
